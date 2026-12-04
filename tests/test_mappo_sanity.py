@@ -18,19 +18,21 @@ def _build_3_item_scenario() -> ScenarioConfig:
         ItemSpec(
             item_id=i,
             spec_name="9.4*2.0",
+            is_special=False,
             mold_type=0,
             proc_time=4.0,
             cure_time=12.0,
             hoist_time=0.5,
+            volume=5.0,
+            weight=12000.0,
             due_date=60.0 + i * 10.0,
-            in_degree=1 if i > 0 else 0,
-            predecessors=[i - 1] if i > 0 else [],
-            successors=[i + 1] if i < 2 else [],
         )
         for i in range(3)
     ]
     return ScenarioConfig(
+        name="mappo_sanity_3",
         items=items,
+        edges=[(0, 1), (1, 2)],
         mold_total_by_group={0: 2},
         ext_windows=[],
         site_cap_events=[],
