@@ -146,6 +146,7 @@ class OMWEnv:
     def _advance_until_decision(
         self,
     ) -> Tuple[Optional[str], int, Optional[np.ndarray], Optional[np.ndarray], Dict[str, Any]]:
+        retried_empty_fel = False
         while True:
             term_state = self.engine.check_termination(self.valid_step_count)
             if term_state["terminated"] or term_state["truncated"]:
@@ -182,6 +183,7 @@ class OMWEnv:
                     else:
                         inst_cost = self.engine.apply_action(ag, eid, only_act)
                         self._add_cost_to_all(inst_cost)
+                        retried_empty_fel = False
                     continue
 
                 if n_legal >= 2:
@@ -194,20 +196,24 @@ class OMWEnv:
 
             # No non-locked ready agent can act at t_now
             if len(self.engine.fel) == 0:
-                # Clear Wait locks once if FEL is empty; verify a non-wait action exists
-                if self.wait_locked["PA"] or self.wait_locked["TA"] or self.wait_locked["AA"]:
+                # Clear Wait locks once if FEL is empty so all ready agents (PA -> TA -> AA) are re-evaluated
+                if not retried_empty_fel and (
+                    self.wait_locked["PA"] or self.wait_locked["TA"] or self.wait_locked["AA"]
+                ):
                     self.wait_locked["PA"].clear()
                     self.wait_locked["TA"] = False
                     self.wait_locked["AA"] = False
-                    retry = self._find_ready_entity_in_order()
-                    if retry is not None:
-                        r_ag, r_eid = retry
-                        r_mask = self.masker.get_mask(
-                            r_ag, r_eid, self.engine, fel_empty=True, soft_mask=self.soft_mask_on
-                        )
-                        if np.any(r_mask[1:] == 1):
-                            continue
-                raise DeadlockError("FEL is empty while project remains unfinished!")
+                    retried_empty_fel = True
+                    continue
+                st = self.engine.state
+                status_counts = np.bincount(st.status, minlength=7).tolist()
+                truck_counts = np.bincount(st.truck_state, minlength=4).tolist()
+                raise DeadlockError(
+                    f"FEL is empty while project remains unfinished! "
+                    f"t_now={st.t_now:.2f}, status_counts={status_counts}, "
+                    f"truck_counts={truck_counts}, bed_state={st.bed_state.tolist()}, "
+                    f"crane_busy={st.crane_busy}, wait_locked={self.wait_locked}"
+                )
 
             t_next = float(self.engine.fel[0][0])
             t_prev = self.engine.state.t_now
