@@ -105,7 +105,7 @@ def test_pbrs_anti_hacking_and_failure_freeze() -> None:
         ag_z, last_trans_z, info_z = env_zero.step(ag_z, act_z)
         mask_z = info_z["next_mask"]
 
-    for t_ag, (rew, _, _, _) in last_transitions.items():
+    for t_ag, (rew, _, _, _, _) in last_transitions.items():
         rew_z = last_trans_z[t_ag][0]
         assert abs(rew - rew_z) < 1e-9, (
             f"Terminal shaping not frozen for {t_ag}: alpha=0.2 ({rew}) vs alpha=0 ({rew_z})"
