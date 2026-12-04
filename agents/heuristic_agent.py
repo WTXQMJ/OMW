@@ -2,15 +2,21 @@
 
 import numpy as np
 
+from agents.base_policy import BasePolicy
 
-class HeuristicAgent:
+
+class HeuristicAgent(BasePolicy):
     """Rule-based baseline that only reads O_PA, O_TA, O_AA and action masks."""
 
     def __init__(self, k_window: int = 5) -> None:
         self.k_window = k_window
 
     def select_action(
-        self, agent_id: str, obs: np.ndarray, mask: np.ndarray
+        self,
+        agent_id: str,
+        obs: np.ndarray,
+        mask: np.ndarray,
+        deterministic: bool = False,
     ) -> int:
         """Select a legal discrete action using only local observations."""
         if agent_id == "PA":

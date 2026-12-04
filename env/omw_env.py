@@ -53,6 +53,7 @@ class OMWEnv:
 
         self.current_agent: Optional[str] = None
         self.current_eid: int = 0
+        self.current_obs: Optional[np.ndarray] = None
         self.current_mask: Optional[np.ndarray] = None
         self._last_window: Optional[np.ndarray] = None
 
@@ -137,6 +138,7 @@ class OMWEnv:
             "terminated": term_state["terminated"],
             "truncated": term_state["truncated"],
             "is_max_time_fail": term_state["is_max_time_fail"],
+            "next_obs": self.current_obs,
             "next_mask": self.current_mask,
             "global_state": self.obs_builder.build_global_state(
                 self.engine, self.current_agent, self.current_eid
@@ -156,6 +158,7 @@ class OMWEnv:
                     self._add_cost_to_all(self.engine.calc_deadline_penalty())
                 self.current_agent = None
                 self.current_eid = 0
+                self.current_obs = None
                 self.current_mask = None
                 return None, 0, None, None, term_state
 
@@ -191,6 +194,7 @@ class OMWEnv:
                     obs = self.obs_builder.build(ag, eid, self.engine)
                     self.current_agent = ag
                     self.current_eid = eid
+                    self.current_obs = obs
                     self.current_mask = mask
                     return ag, eid, obs, mask, term_state
 
