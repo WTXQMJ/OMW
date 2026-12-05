@@ -1,7 +1,9 @@
 """MAPPO Policy wrapper and asynchronous multi-episode PPO trainer."""
 
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
+import random
 from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
@@ -183,7 +185,11 @@ class MAPPOTrainer:
         makespans = []
         completions = []
         valid_steps = []
+        ep_returns = []
+        act_counts: Dict[str, int] = {ag: 0 for ag in AGENTS}
+        wait_counts: Dict[str, int] = {ag: 0 for ag in AGENTS}
         last_alpha = 0.0
+        last_soft_mask_on = False
 
         append_id = self.train_cfg.critic_mode == "shared_onehot"
 
@@ -195,6 +201,8 @@ class MAPPOTrainer:
             self.buffer.reset_episode_state()
             ag, obs, mask, info = env.reset(seed=ep_seed, progress=progress)
             last_alpha = env.alpha
+            last_soft_mask_on = bool(env.soft_mask_on)
+            ep_return = 0.0
 
             while ag is not None:
                 assert obs is not None and mask is not None
@@ -202,10 +210,14 @@ class MAPPOTrainer:
                 act, logp, val = self.policy.act_with_value(
                     ag, obs, state, mask, deterministic=False
                 )
+                act_counts[ag] += 1
+                if act == 0:
+                    wait_counts[ag] += 1
                 self.buffer.record_action(ag, obs, state, mask, act, logp, val)
 
                 next_ag, transitions, info = env.step(ag, act)
                 for t_ag, (rew, _, _, terminated, truncated) in transitions.items():
+                    ep_return += float(rew)
                     self.buffer.close_transition(t_ag, rew, bool(terminated or truncated))
 
                 ag = next_ag
@@ -235,13 +247,19 @@ class MAPPOTrainer:
                 1.0 if (terminated and not bool(info["is_max_time_fail"])) else 0.0
             )
             valid_steps.append(float(info["valid_steps"]))
+            ep_returns.append(ep_return)
 
         return {
             "rollout_mean_tpc": float(np.mean(tpcs)),
             "rollout_completion_rate": float(np.mean(completions)),
             "rollout_mean_makespan_h": float(np.mean(makespans)),
             "rollout_mean_valid_steps": float(np.mean(valid_steps)),
+            "mean_ep_return": float(np.mean(ep_returns)),
             "alpha": float(last_alpha),
+            "soft_mask_on": bool(last_soft_mask_on),
+            "pa_wait_ratio": float(wait_counts["PA"] / max(1, act_counts["PA"])),
+            "ta_hold_ratio": float(wait_counts["TA"] / max(1, act_counts["TA"])),
+            "aa_idle_ratio": float(wait_counts["AA"] / max(1, act_counts["AA"])),
         }
 
     def update(self) -> Dict[str, float]:
@@ -251,6 +269,8 @@ class MAPPOTrainer:
         total_entropy = 0.0
         total_kl = 0.0
         n_updates = 0
+        agent_policy_loss: Dict[str, float] = {ag: 0.0 for ag in AGENTS}
+        agent_updates: Dict[str, int] = {ag: 0 for ag in AGENTS}
 
         for ag in AGENTS:
             if self.buffer.size(ag) == 0:
@@ -332,12 +352,18 @@ class MAPPOTrainer:
                     total_entropy += float(entropy.item())
                     total_kl += float(approx_kl)
                     n_updates += 1
+                    agent_policy_loss[ag] += float(policy_loss.item())
+                    agent_updates[ag] += 1
 
         self.buffer.clear()
         denom = max(1, n_updates)
         return {
             "policy_loss": total_policy_loss / denom,
             "value_loss": total_value_loss / denom,
+            "critic_loss": total_value_loss / denom,
+            "pa_actor_loss": agent_policy_loss["PA"] / max(1, agent_updates["PA"]),
+            "ta_actor_loss": agent_policy_loss["TA"] / max(1, agent_updates["TA"]),
+            "aa_actor_loss": agent_policy_loss["AA"] / max(1, agent_updates["AA"]),
             "entropy": total_entropy / denom,
             "approx_kl": total_kl / denom,
         }
@@ -348,37 +374,124 @@ class MAPPOTrainer:
         episode: int,
         progress: float,
         best_eval_tpc: float = float("inf"),
+        update_iter: int = 0,
+        algo_name: Optional[str] = None,
+        scenario_name: Optional[str] = None,
+        run_timestamp: Optional[str] = None,
+        seed: Optional[int] = None,
     ) -> None:
-        """Save full training state including actors, critic/PopArt, and optimizers."""
+        """Save full resume checkpoint including actors, critic, PopArt, optimizers, RNG, and metadata."""
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = self.policy.state_dict()
+
+        popart_stats: Dict[str, Any] = {"use_popart": bool(self.policy.critic.use_popart)}
+        if self.policy.critic.use_popart and hasattr(self.policy.critic, "v_out"):
+            v_out = self.policy.critic.v_out
+            popart_stats.update(
+                {
+                    "mu": v_out.mu.detach().cpu().clone(),
+                    "nu": v_out.nu.detach().cpu().clone(),
+                    "sigma": v_out.sigma.detach().cpu().clone(),
+                    "debiasing_term": v_out.debiasing_term.detach().cpu().clone(),
+                }
+            )
+
+        rng_state: Dict[str, Any] = {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch_cpu": torch.get_rng_state(),
+            "torch_cuda": (
+                torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            ),
+        }
+
+        now_dt = datetime.now()
         payload.update(
             {
-                "actor_optimizers": {
-                    ag: opt.state_dict() for ag, opt in self.actor_optimizers.items()
+                "popart_stats": popart_stats,
+                "optimizers": {
+                    "actors": {
+                        ag: opt.state_dict()
+                        for ag, opt in self.actor_optimizers.items()
+                    },
+                    "critic": self.critic_optimizer.state_dict(),
                 },
-                "critic_optimizer": self.critic_optimizer.state_dict(),
+                "rng": rng_state,
+                "update_iter": int(update_iter),
                 "episode": int(episode),
                 "progress": float(progress),
                 "best_eval_tpc": float(best_eval_tpc),
+                "run_timestamp": run_timestamp or now_dt.strftime("%Y%m%d_%H%M%S"),
+                "saved_at": now_dt.isoformat(timespec="seconds"),
+                "algo_name": algo_name or self.train_cfg.algo_name,
+                "scenario_name": scenario_name or self.train_cfg.scenario_name,
+                "seed": int(seed if seed is not None else self.train_cfg.seed),
             }
         )
         torch.save(payload, target)
 
-    def load_checkpoint(self, path: Union[str, Path]) -> Dict[str, Any]:
-        """Restore actors, critic/PopArt, optimizers, and episode counters."""
+    def load_checkpoint(
+        self, path: Union[str, Path], restore_rng: bool = True
+    ) -> Dict[str, Any]:
+        """Restore actors, critic, PopArt stats, optimizers, RNG states, and counters."""
         payload = torch.load(Path(path), map_location=self.device, weights_only=False)
         self.policy.load_state_dict(payload)
-        if "actor_optimizers" in payload:
+
+        popart_stats = payload.get("popart_stats")
+        if (
+            isinstance(popart_stats, dict)
+            and popart_stats.get("use_popart")
+            and self.policy.critic.use_popart
+            and hasattr(self.policy.critic, "v_out")
+        ):
+            v_out = self.policy.critic.v_out
+            for buf_name in ("mu", "nu", "sigma", "debiasing_term"):
+                if buf_name in popart_stats and hasattr(v_out, buf_name):
+                    getattr(v_out, buf_name).data.copy_(
+                        popart_stats[buf_name].to(self.device)
+                    )
+
+        optimizers_payload = payload.get("optimizers")
+        if isinstance(optimizers_payload, dict):
+            actor_opts = optimizers_payload.get("actors", {})
             for ag in AGENTS:
-                self.actor_optimizers[ag].load_state_dict(
-                    payload["actor_optimizers"][ag]
-                )
-        if "critic_optimizer" in payload:
-            self.critic_optimizer.load_state_dict(payload["critic_optimizer"])
+                if ag in actor_opts:
+                    self.actor_optimizers[ag].load_state_dict(actor_opts[ag])
+            if "critic" in optimizers_payload:
+                self.critic_optimizer.load_state_dict(optimizers_payload["critic"])
+        else:
+            if "actor_optimizers" in payload:
+                for ag in AGENTS:
+                    self.actor_optimizers[ag].load_state_dict(
+                        payload["actor_optimizers"][ag]
+                    )
+            if "critic_optimizer" in payload:
+                self.critic_optimizer.load_state_dict(payload["critic_optimizer"])
+
+        if restore_rng and isinstance(payload.get("rng"), dict):
+            rng_state = payload["rng"]
+            if "python" in rng_state:
+                random.setstate(rng_state["python"])
+            if "numpy" in rng_state:
+                np.random.set_state(rng_state["numpy"])
+            if "torch_cpu" in rng_state and rng_state["torch_cpu"] is not None:
+                torch.set_rng_state(rng_state["torch_cpu"].cpu())
+            if (
+                torch.cuda.is_available()
+                and rng_state.get("torch_cuda") is not None
+            ):
+                cuda_states = [t.cpu() for t in rng_state["torch_cuda"]]
+                torch.cuda.set_rng_state_all(cuda_states)
+
         return {
+            "update_iter": int(payload.get("update_iter", 0)),
             "episode": int(payload.get("episode", 0)),
             "progress": float(payload.get("progress", 0.0)),
             "best_eval_tpc": float(payload.get("best_eval_tpc", float("inf"))),
+            "run_timestamp": payload.get("run_timestamp", ""),
+            "saved_at": payload.get("saved_at", ""),
+            "algo_name": payload.get("algo_name", ""),
+            "scenario_name": payload.get("scenario_name", ""),
+            "seed": payload.get("seed", None),
         }

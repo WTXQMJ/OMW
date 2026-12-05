@@ -1,9 +1,11 @@
 """Global environment, physical, economic, and normalization configuration for OMW."""
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+import json
 import os
 from pathlib import Path
-from typing import Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 # =============================================================================
@@ -18,10 +20,91 @@ LOG_DIR: Path = RESULTS_DIR / "logs"
 DEVICE: str = os.getenv("OMW_DEVICE", "cuda:0")
 
 
+@dataclass(frozen=True)
+class RunPaths:
+    """Isolated per-run directory layout under results/{algo_name}_{YYYYMMDD_HHMMSS}/."""
+
+    run_dir: Path
+    checkpoints_dir: Path
+    logs_dir: Path
+    figures_dir: Path
+    run_timestamp: str
+
+
 def ensure_dirs() -> None:
     """Create result, checkpoint, and log directories if they do not exist."""
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def create_run_dir(
+    algo_name: str = "mappo",
+    run_timestamp: Optional[str] = None,
+    results_dir: Optional[Path] = None,
+) -> RunPaths:
+    """Create a timestamped run directory with checkpoints/, logs/, and figures/ subdirs."""
+    ts = run_timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    base_dir = Path(results_dir) if results_dir is not None else RESULTS_DIR
+    run_dir = base_dir / f"{algo_name}_{ts}"
+    checkpoints_dir = run_dir / "checkpoints"
+    logs_dir = run_dir / "logs"
+    figures_dir = run_dir / "figures"
+
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    figures_dir.mkdir(parents=True, exist_ok=True)
+
+    return RunPaths(
+        run_dir=run_dir,
+        checkpoints_dir=checkpoints_dir,
+        logs_dir=logs_dir,
+        figures_dir=figures_dir,
+        run_timestamp=ts,
+    )
+
+
+def _to_json_safe(obj: Any) -> Any:
+    """Convert dataclasses, Pydantic models, Paths, and tuples into JSON-safe objects."""
+    if hasattr(obj, "model_dump"):
+        return obj.model_dump()
+    if hasattr(obj, "__dataclass_fields__"):
+        return asdict(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    return obj
+
+
+def save_config_snapshot(
+    run_paths: RunPaths,
+    algo_name: str,
+    scenario_name: str,
+    seed: int,
+    start_time: str,
+    train_cfg: Any,
+    env_cfg: Any,
+    scenario: Any = None,
+    extra: Optional[Dict[str, Any]] = None,
+) -> Path:
+    """Save algorithm, scenario, hyperparameters, seed, and start time to config_snapshot.json."""
+    snapshot: Dict[str, Any] = {
+        "algo_name": algo_name,
+        "scenario_name": scenario_name,
+        "seed": int(seed),
+        "start_time": start_time,
+        "run_timestamp": run_paths.run_timestamp,
+        "run_dir": str(run_paths.run_dir),
+        "train_cfg": _to_json_safe(train_cfg),
+        "env_cfg": _to_json_safe(env_cfg),
+    }
+    if scenario is not None:
+        snapshot["scenario"] = _to_json_safe(scenario)
+    if extra:
+        snapshot.update(extra)
+
+    target = run_paths.run_dir / "config_snapshot.json"
+    with target.open("w", encoding="utf-8") as f:
+        json.dump(snapshot, f, indent=2, ensure_ascii=False, default=str)
+    return target
 
 
 # =============================================================================

@@ -156,6 +156,15 @@ class OMWEnv:
                     self._add_cost_to_all(self.engine.calc_trunc_fail_penalty())
                 elif term_state["terminated"]:
                     self._add_cost_to_all(self.engine.calc_deadline_penalty())
+                self.engine.record_trace(
+                    step_idx=self.valid_step_count + self.auto_skip_count,
+                    dt=0.0,
+                    active_agent=None,
+                    action=None,
+                    mask=None,
+                    is_auto_skip=False,
+                    record_type="terminal",
+                )
                 self.current_agent = None
                 self.current_eid = 0
                 self.current_obs = None
@@ -180,6 +189,8 @@ class OMWEnv:
                         action=only_act,
                         mask=mask,
                         is_auto_skip=True,
+                        record_type="action",
+                        entity_id=eid,
                     )
                     if only_act == 0:
                         self._lock_wait(ag, eid)
@@ -233,12 +244,25 @@ class OMWEnv:
                     action=None,
                     mask=None,
                     is_auto_skip=False,
+                    record_type="time_advance",
                 )
 
             events = self.engine.pop_all_at(t_next)
             for ev in events:
                 self.engine.handle_event(ev)
                 self._unlock_wait_by_event(ev[3])
+                self.engine.record_trace(
+                    step_idx=self.valid_step_count + self.auto_skip_count,
+                    dt=0.0,
+                    active_agent=None,
+                    action=None,
+                    mask=None,
+                    is_auto_skip=False,
+                    record_type="event",
+                    event_type=ev[3],
+                    entity_id=ev[2],
+                    event_payload=ev[4],
+                )
 
     def reset(
         self, seed: Optional[int] = None, progress: float = 0.0
@@ -281,6 +305,8 @@ class OMWEnv:
             action=action,
             mask=self.current_mask,
             is_auto_skip=False,
+            record_type="action",
+            entity_id=self.current_eid,
         )
 
         if action == 0:

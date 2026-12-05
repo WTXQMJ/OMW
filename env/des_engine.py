@@ -65,6 +65,10 @@ class DESEngine:
         self.cost_breakdown: Dict[str, float] = {}
         self.trunc_fail_penalty: float = 0.0
         self.total_cost: float = 0.0
+        self.jit_hoist_count: int = 0
+        self.buf_hoist_count: int = 0
+        self.mold_switch_count: int = 0
+        self.total_trips: int = 0
         self.trace_log: List[Dict[str, Any]] = []
 
         self._ext_windows_sorted = sorted(
@@ -108,6 +112,10 @@ class DESEngine:
         }
         self.trunc_fail_penalty = 0.0
         self.total_cost = 0.0
+        self.jit_hoist_count = 0
+        self.buf_hoist_count = 0
+        self.mold_switch_count = 0
+        self.total_trips = 0
         self.trace_log.clear()
 
         for win_idx, win in enumerate(self._ext_windows_sorted):
@@ -152,6 +160,7 @@ class DESEngine:
                 setup_dt = self.cfg.setup_time
                 inst_cost = self.cfg.c_setup
                 self.cost_breakdown["setup"] += inst_cost
+                self.mold_switch_count += 1
                 self.total_cost += inst_cost
                 st.bed_mold[bed_id] = m_type
             else:
@@ -183,6 +192,7 @@ class DESEngine:
 
             inst_cost = self.cfg.c_trip
             self.cost_breakdown["trip"] += inst_cost
+            self.total_trips += 1
             self.total_cost += inst_cost
 
             arrive_t = st.t_now + self.cfg.t_transit
@@ -193,6 +203,7 @@ class DESEngine:
                 item_id = st.select_best_jit_item()
                 assert item_id != -1, "No legal JIT item on site trucks"
                 st.crane_task_type = CRANE_JIT
+                self.jit_hoist_count += 1
                 duration = float(st.hoist_time[item_id])
             elif action == 2:
                 item_id = st.select_unload_item()
@@ -205,6 +216,7 @@ class DESEngine:
                 item_id = st.select_best_buf_item()
                 assert item_id != -1, "No legal item in site buffer"
                 st.crane_task_type = CRANE_BUF
+                self.buf_hoist_count += 1
                 duration = float(st.hoist_time[item_id])
             else:
                 raise ValueError(f"Unsupported AA action: {action}")
@@ -464,25 +476,46 @@ class DESEngine:
         action: Optional[int],
         mask: Optional[np.ndarray],
         is_auto_skip: bool,
+        record_type: str = "action",
+        event_type: Optional[str] = None,
+        entity_id: Optional[int] = None,
+        event_payload: Optional[Any] = None,
     ) -> None:
-        """Append lightweight trace snapshot only when enable_trace is True."""
+        """Append full event/state trace snapshot only when enable_trace is True."""
         if not self.cfg.enable_trace:
             return
         st = self.state
         self.trace_log.append(
             {
-                "step_idx": step_idx,
-                "t_now": st.t_now,
-                "dt": dt,
+                "step_idx": int(step_idx),
+                "record_type": record_type,
+                "t_now": float(st.t_now),
+                "dt": float(dt),
                 "active_agent": active_agent,
-                "action": action,
+                "entity_id": int(entity_id) if entity_id is not None else None,
+                "action": int(action) if action is not None else None,
+                "event_type": event_type,
+                "event_payload": event_payload,
                 "mask": mask.tolist() if mask is not None else None,
-                "is_auto_skip": is_auto_skip,
+                "is_auto_skip": bool(is_auto_skip),
+                "bed_state": st.bed_state.tolist(),
+                "bed_mold": st.bed_mold.tolist(),
+                "bed_item": st.bed_item.tolist(),
+                "mold_locked": st.mold_locked.tolist(),
+                "truck_state": st.truck_state.tolist(),
+                "truck_arrive_t": [float(x) for x in st.truck_arrive_t.tolist()],
+                "crane_busy": bool(st.crane_busy),
+                "crane_target_item": int(st.crane_target_item),
+                "crane_task_type": int(st.crane_task_type),
+                "item_status": st.status.tolist(),
+                "item_is_cured": st.is_cured.tolist(),
                 "status_counts": [int(np.sum(st.status == s)) for s in range(7)],
+                "is_cured": int(st.count_factory_ready()),
+                "is_cured_total": int(np.sum(st.is_cured)),
                 "truck_counts": [int(np.sum(st.truck_state == c)) for c in range(3)],
-                "site_cap": st.site_cap_max,
-                "cost_breakdown": dict(self.cost_breakdown),
-                "trunc_fail_penalty": self.trunc_fail_penalty,
-                "total_cost": self.total_cost,
+                "site_cap": int(st.site_cap_max),
+                "cost_breakdown": {k: float(v) for k, v in self.cost_breakdown.items()},
+                "trunc_fail_penalty": float(self.trunc_fail_penalty),
+                "total_cost": float(self.total_cost),
             }
         )

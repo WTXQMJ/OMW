@@ -45,7 +45,9 @@ class TrainConfig:
     save_interval: int = 50
     eval_seed_start: int = 10000
 
-    # Logging
+    # Logging & Run Metadata
+    algo_name: str = "mappo"
+    scenario_name: str = "26_item"
     run_name: str = "mappo_26item"
     use_wandb: bool = False
     wandb_project: str = "omw-marl"
