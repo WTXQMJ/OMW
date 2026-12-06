@@ -1,9 +1,16 @@
-"""Algorithm-agnostic, data-driven publication figure generator for OMW."""
+"""Algorithm-agnostic, data-driven publication figure generator for OMW.
+
+Strictly decoupled from env/, algo/, models/, and agents/.
+All figures are single-canvas plots (no multi-panel subplots; only
+scale_runtime_dual_axis.png uses ax.twinx()) and follow the no-title rule.
+Actor Loss is dynamically split into one independent PNG per agent.
+"""
 
 import argparse
 import csv
 import json
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import matplotlib
@@ -12,7 +19,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from utils.plot_config import PlotConfig, apply_plot_style, style_axes
+from utils.plot_config import (
+    PlotConfig,
+    apply_plot_style,
+    merge_plot_config,
+    save_figure,
+    style_axes,
+)
 
 
 COST_SERIES_SPECS: List[Tuple[str, str, str]] = [
@@ -35,15 +48,58 @@ SUMMARY_COST_SPECS: List[Tuple[str, str, str]] = [
     ("cost_deadline_mean", "Deadline Penalty", "#999999"),
 ]
 
+ALGO_PALETTE: List[str] = [
+    "#2B5B84",
+    "#D55E00",
+    "#2CA02C",
+    "#E69F00",
+    "#9467BD",
+    "#8C564B",
+    "#17BECF",
+]
+
+
+def _resolve_cfg(style: Optional[Union[PlotConfig, Dict[str, Any]]] = None) -> PlotConfig:
+    if isinstance(style, PlotConfig):
+        return style
+    style_dict = apply_plot_style(style_overrides=style)
+    return merge_plot_config(None, style_dict)
+
 
 def _read_csv_rows(path: Path) -> Tuple[List[str], List[Dict[str, str]]]:
     if not path.exists() or path.stat().st_size == 0:
         return [], []
-    with path.open("r", encoding="utf-8", newline="") as f:
-        reader = csv.DictReader(f)
-        fieldnames = list(reader.fieldnames or [])
-        rows = [dict(r) for r in reader]
-    return fieldnames, rows
+    try:
+        with path.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or [])
+            rows = [dict(r) for r in reader]
+        return fieldnames, rows
+    except Exception as exc:
+        print(f"[SKIP] Failed to read CSV {path}: {exc}")
+        return [], []
+
+
+def _read_json_dict(path: Path) -> Dict[str, Any]:
+    if not path.exists() or path.stat().st_size == 0:
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        print(f"[SKIP] Failed to parse JSON {path}: {exc}")
+        return {}
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val in ("", None):
+        return default
+    try:
+        out = float(val)
+        return out if np.isfinite(out) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _extract_numeric_series(
@@ -69,351 +125,316 @@ def _extract_numeric_series(
     return np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64)
 
 
-def _safe_float(val: Any, default: float = 0.0) -> float:
-    if val in ("", None):
-        return default
-    try:
-        out = float(val)
-        return out if np.isfinite(out) else default
-    except (TypeError, ValueError):
-        return default
+def _resolve_x_col(fieldnames: List[str]) -> str:
+    if "update_iter" in fieldnames:
+        return "update_iter"
+    if "total_episodes" in fieldnames:
+        return "total_episodes"
+    return ""
 
 
-def _save_fig(fig: plt.Figure, out_path: Path, cfg: PlotConfig) -> Path:
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=cfg.dpi, bbox_inches="tight")
-    plt.close(fig)
-    return out_path
+def _infer_algo_label(run_path: Path) -> str:
+    snap = _read_json_dict(run_path / "config_snapshot.json")
+    if snap.get("algo_name"):
+        return str(snap["algo_name"])
+    name = run_path.name
+    return name.split("_")[0] if "_" in name else name
 
 
-def _plot_convergence_dual(
+def _find_progress_x(rows: List[Dict[str, str]], x_col: str, target_p: float) -> Optional[float]:
+    if not rows or "progress" not in rows[0]:
+        return None
+    for r in rows:
+        p = _safe_float(r.get("progress"), float("nan"))
+        x = _safe_float(r.get(x_col), float("nan"))
+        if np.isfinite(p) and np.isfinite(x) and p >= target_p:
+            return x
+    return None
+
+
+def _annotate_schedule_milestones(
+    ax: Any,
     rows: List[Dict[str, str]],
-    fieldnames: List[str],
-    out_path: Path,
+    x_col: str,
     cfg: PlotConfig,
+) -> None:
+    x_soft = _find_progress_x(rows, x_col, 0.20)
+    x_pbrs_s = _find_progress_x(rows, x_col, 0.40)
+    x_pbrs_e = _find_progress_x(rows, x_col, 0.80)
+    if x_soft is not None:
+        ax.axvline(x_soft, color="#7F7F7F", linestyle=":", linewidth=cfg.ref_lw, label="Soft Mask Off (20%)")
+    if x_pbrs_s is not None and x_pbrs_e is not None and x_pbrs_e > x_pbrs_s:
+        ax.axvspan(x_pbrs_s, x_pbrs_e, color="#BCBD22", alpha=0.10, label="PBRS Anneal (40%-80%)")
+
+
+# =============================================================================
+# Category 1: Training Convergence & Diagnostics
+# =============================================================================
+def plot_convergence_return(
+    run_dirs: Sequence[Union[str, Path]],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
 ) -> Optional[Path]:
-    x_col = "update_iter" if "update_iter" in fieldnames else (
-        "total_episodes" if "total_episodes" in fieldnames else ""
-    )
-    if not x_col:
-        print("[Plotter] Warning: missing x-axis column (update_iter/total_episodes); skipping convergence plot.")
-        return None
+    """Plot single-run or multi-algorithm Mean +/- Std normalized episode return."""
+    cfg = _resolve_cfg(style)
+    grouped: Dict[str, List[Tuple[np.ndarray, np.ndarray]]] = {}
+    used_x_col = "update_iter"
+    first_rows: List[Dict[str, str]] = []
 
-    has_ret = "mean_ep_return" in fieldnames
-    has_tpc = "eval_tpc" in fieldnames
-    if not has_ret and not has_tpc:
-        print("[Plotter] Warning: missing mean_ep_return and eval_tpc; skipping convergence plot.")
-        return None
-
-    x_ret, y_ret = _extract_numeric_series(rows, x_col, "mean_ep_return") if has_ret else (np.array([]), np.array([]))
-    x_tpc, y_tpc = _extract_numeric_series(rows, x_col, "eval_tpc") if has_tpc else (np.array([]), np.array([]))
-    if x_ret.size == 0 and x_tpc.size == 0:
-        print("[Plotter] Warning: no valid numeric points for convergence plot; skipping.")
-        return None
-
-    fig, axes = plt.subplots(1, 2, figsize=cfg.figsize_wide, constrained_layout=True)
-    x_label = "Update Iteration" if x_col == "update_iter" else "Total Episodes"
-
-    ax_l, ax_r = axes[0], axes[1]
-    style_axes(ax_l, cfg)
-    style_axes(ax_r, cfg)
-
-    if x_ret.size > 0:
-        ax_l.plot(x_ret, y_ret, color="#1f77b4", linewidth=cfg.main_lw, label="Mean Episode Return")
-        ax_l.legend(frameon=False, loc="best")
-    ax_l.set_xlabel(x_label, labelpad=cfg.labelpad)
-    ax_l.set_ylabel("Episode Return (-)", labelpad=cfg.labelpad)
-
-    if x_tpc.size > 0:
-        ax_r.plot(x_tpc, y_tpc, color="#d62728", linewidth=cfg.main_lw, marker="o", markersize=3.5, label="Eval True TPC")
-        best_running = np.minimum.accumulate(y_tpc)
-        ax_r.plot(x_tpc, best_running, color="#2ca02c", linewidth=cfg.ref_lw, linestyle="--", label="Best-So-Far TPC")
-        ax_r.legend(frameon=False, loc="best")
-    ax_r.set_xlabel(x_label, labelpad=cfg.labelpad)
-    ax_r.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
-
-    return _save_fig(fig, out_path, cfg)
-
-
-def _plot_agent_action_ratios(
-    rows: List[Dict[str, str]],
-    fieldnames: List[str],
-    out_path: Path,
-    cfg: PlotConfig,
-) -> Optional[Path]:
-    x_col = "update_iter" if "update_iter" in fieldnames else (
-        "total_episodes" if "total_episodes" in fieldnames else ""
-    )
-    ratio_cols = [
-        ("pa_wait_ratio", "PA Wait Ratio", "#1f77b4"),
-        ("ta_hold_ratio", "TA Hold Ratio", "#ff7f0e"),
-        ("aa_idle_ratio", "AA Idle Ratio", "#2ca02c"),
-    ]
-    available = [(c, lbl, col) for c, lbl, col in ratio_cols if c in fieldnames]
-    if not x_col or not available:
-        print("[Plotter] Warning: missing action ratio columns in train_metrics.csv; skipping action ratio plot.")
-        return None
-
-    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
-    style_axes(ax, cfg)
-    plotted = 0
-    for col_name, label, color in available:
-        xs, ys = _extract_numeric_series(rows, x_col, col_name)
+    for rd in run_dirs:
+        rd_path = Path(rd)
+        csv_path = rd_path / "logs" / "train_metrics.csv"
+        if not csv_path.exists():
+            continue
+        fields, rows = _read_csv_rows(csv_path)
+        x_col = _resolve_x_col(fields)
+        if not x_col or "mean_ep_return" not in fields:
+            continue
+        used_x_col = x_col
+        if not first_rows:
+            first_rows = rows
+        xs, ys = _extract_numeric_series(rows, x_col, "mean_ep_return")
         if xs.size > 0:
-            ax.plot(xs, ys * 100.0, linewidth=cfg.main_lw, color=color, label=label)
-            plotted += 1
+            algo = _infer_algo_label(rd_path)
+            grouped.setdefault(algo, []).append((xs, ys))
 
-    if plotted == 0:
-        plt.close(fig)
-        return None
-
-    ax.set_xlabel("Update Iteration" if x_col == "update_iter" else "Total Episodes", labelpad=cfg.labelpad)
-    ax.set_ylabel("Wait / Hold / Idle Ratio (%)", labelpad=cfg.labelpad)
-    ax.set_ylim(bottom=0.0)
-    ax.legend(frameon=False, loc="best")
-    return _save_fig(fig, out_path, cfg)
-
-
-def _plot_trace_cost_breakdown(
-    trace_data: Dict[str, Any],
-    out_path: Path,
-    cfg: PlotConfig,
-) -> Optional[Path]:
-    bd = trace_data.get("cost_breakdown")
-    if not isinstance(bd, dict):
-        events = trace_data.get("events")
-        if isinstance(events, list) and events:
-            bd = events[-1].get("cost_breakdown")
-    if not isinstance(bd, dict) or not bd:
-        print("[Plotter] Warning: cost_breakdown missing in best_trace.json; skipping cost breakdown plot.")
+    if not grouped:
+        print("[SKIP] convergence_return.png: missing train_metrics.csv or mean_ep_return column.")
         return None
 
     fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
     style_axes(ax, cfg)
 
-    bottom = 0.0
-    for key, label, color in COST_SERIES_SPECS:
-        val = _safe_float(bd.get(key, 0.0))
-        ax.bar([0], [val], bottom=bottom, width=0.45, color=color, edgecolor="black", linewidth=0.5, label=label)
-        bottom += val
+    for idx, (algo, series_list) in enumerate(sorted(grouped.items())):
+        color = ALGO_PALETTE[idx % len(ALGO_PALETTE)]
+        if len(series_list) == 1:
+            xs, ys = series_list[0]
+            ax.plot(xs, ys, color=color, linewidth=cfg.main_lw, label=algo)
+        else:
+            common_x = np.unique(np.concatenate([s[0] for s in series_list]))
+            interp_ys = np.vstack([np.interp(common_x, s[0], s[1]) for s in series_list])
+            mean_y = np.mean(interp_ys, axis=0)
+            std_y = np.std(interp_ys, axis=0)
+            ax.plot(common_x, mean_y, color=color, linewidth=cfg.main_lw, label=f"{algo} (n={len(series_list)})")
+            ax.fill_between(common_x, mean_y - std_y, mean_y + std_y, color=color, alpha=0.18)
 
-    fail_pen = _safe_float(trace_data.get("trunc_fail_penalty", 0.0))
-    if fail_pen > 0.0:
-        ax.bar([0], [fail_pen], bottom=bottom, width=0.45, color="#444444", edgecolor="black", linewidth=0.5, label="Fail Penalty")
-        bottom += fail_pen
+    if first_rows:
+        _annotate_schedule_milestones(ax, first_rows, used_x_col, cfg)
 
-    ax.set_xticks([0])
-    ax.set_xticklabels(["Best Solution"])
-    ax.set_xlim(-0.8, 0.8)
-    ax.set_ylabel("Cumulative Cost (CNY)", labelpad=cfg.labelpad)
-    ax.set_xlabel("Cost Decomposition", labelpad=cfg.labelpad)
-    ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1.0))
-    return _save_fig(fig, out_path, cfg)
-
-
-def _extract_gantt_intervals(events: List[Dict[str, Any]]) -> Dict[str, List[Tuple[float, float, str]]]:
-    """Reconstruct PA bed, TA trip, and AA crane intervals from trace events."""
-    intervals: Dict[str, List[Tuple[float, float, str]]] = {}
-    active_beds: Dict[int, Tuple[float, int]] = {}
-    active_crane: Optional[Tuple[float, int, int]] = None
-
-    for ev in events:
-        t_now = _safe_float(ev.get("t_now", 0.0))
-        bed_item = ev.get("bed_item")
-        bed_state = ev.get("bed_state")
-        if isinstance(bed_item, list) and isinstance(bed_state, list):
-            for b_idx, b_st in enumerate(bed_state):
-                row_key = f"PA Bed {b_idx}"
-                intervals.setdefault(row_key, [])
-                item_id = int(bed_item[b_idx]) if b_idx < len(bed_item) else -1
-                if int(b_st) == 1 and item_id >= 0:
-                    if b_idx not in active_beds:
-                        active_beds[b_idx] = (t_now, item_id)
-                else:
-                    if b_idx in active_beds:
-                        t_start, old_item = active_beds.pop(b_idx)
-                        if t_now > t_start:
-                            intervals[row_key].append((t_start, t_now, f"Item {old_item}"))
-
-        crane_busy = ev.get("crane_busy")
-        crane_item = ev.get("crane_target_item", -1)
-        crane_task = ev.get("crane_task_type", 0)
-        if crane_busy is not None:
-            intervals.setdefault("AA Crane", [])
-            if bool(crane_busy):
-                if active_crane is None:
-                    active_crane = (t_now, int(crane_item), int(crane_task))
-            else:
-                if active_crane is not None:
-                    t_start, old_item, _ = active_crane
-                    active_crane = None
-                    if t_now > t_start:
-                        intervals["AA Crane"].append((t_start, t_now, f"Item {old_item}"))
-
-        if ev.get("active_agent") == "TA" and ev.get("action") not in (None, 0):
-            intervals.setdefault("TA Dispatch", []).append((t_now, t_now + 0.5, f"Act {ev.get('action')}"))
-
-    return intervals
+    ax.set_xlabel("Update Iteration" if used_x_col == "update_iter" else "Total Episodes", labelpad=cfg.labelpad)
+    ax.set_ylabel("Normalized Episode Return (-)", labelpad=cfg.labelpad)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
 
 
-def _plot_gantt(
-    trace_data: Dict[str, Any],
-    out_path: Path,
-    cfg: PlotConfig,
+def plot_convergence_tpc(
+    run_dirs: Sequence[Union[str, Path]],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+    heuristic_tpc: Optional[float] = None,
 ) -> Optional[Path]:
-    events = trace_data.get("events")
-    if not isinstance(events, list) or not events:
-        print("[Plotter] Warning: events missing in best_trace.json; skipping Gantt chart.")
+    """Plot single-run or multi-algorithm evaluation true TPC convergence curve."""
+    cfg = _resolve_cfg(style)
+    grouped: Dict[str, List[Tuple[np.ndarray, np.ndarray]]] = {}
+    used_x_col = "update_iter"
+    first_rows: List[Dict[str, str]] = []
+
+    for rd in run_dirs:
+        rd_path = Path(rd)
+        csv_path = rd_path / "logs" / "train_metrics.csv"
+        if not csv_path.exists():
+            continue
+        fields, rows = _read_csv_rows(csv_path)
+        x_col = _resolve_x_col(fields)
+        if not x_col or "eval_tpc" not in fields:
+            continue
+        used_x_col = x_col
+        if not first_rows:
+            first_rows = rows
+        xs, ys = _extract_numeric_series(rows, x_col, "eval_tpc")
+        if xs.size > 0:
+            algo = _infer_algo_label(rd_path)
+            grouped.setdefault(algo, []).append((xs, ys))
+
+    if not grouped:
+        print("[SKIP] convergence_tpc.png: missing train_metrics.csv or eval_tpc data.")
         return None
 
-    intervals = _extract_gantt_intervals(events)
-    rows_nonempty = [(k, v) for k, v in intervals.items() if v]
-    if not rows_nonempty:
-        print("[Plotter] Warning: no Gantt intervals reconstructed from trace events; skipping.")
-        return None
-
-    fig, ax = plt.subplots(figsize=cfg.figsize_wide, constrained_layout=True)
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
     style_axes(ax, cfg)
 
-    palette = {"PA": "#2B5B84", "TA": "#E69F00", "AA": "#2CA02C"}
-    y_ticks: List[int] = []
-    y_labels: List[str] = []
-    for idx, (res_name, spans) in enumerate(rows_nonempty):
-        prefix = res_name.split()[0]
-        color = palette.get(prefix, "#4E84C4")
-        broken = [(s, max(0.1, e - s)) for s, e, _ in spans]
-        ax.broken_barh(broken, (idx - 0.35, 0.7), facecolors=color, edgecolors="black", linewidth=0.4, alpha=0.88)
-        y_ticks.append(idx)
-        y_labels.append(res_name)
+    for idx, (algo, series_list) in enumerate(sorted(grouped.items())):
+        color = ALGO_PALETTE[idx % len(ALGO_PALETTE)]
+        if len(series_list) == 1:
+            xs, ys = series_list[0]
+            ax.plot(xs, ys, color=color, linewidth=cfg.main_lw, marker="o", markersize=3.5, label=f"{algo} Eval TPC")
+            ax.plot(xs, np.minimum.accumulate(ys), color=color, linewidth=cfg.ref_lw, linestyle="--", alpha=0.8, label=f"{algo} Best-So-Far")
+        else:
+            common_x = np.unique(np.concatenate([s[0] for s in series_list]))
+            interp_ys = np.vstack([np.interp(common_x, s[0], s[1]) for s in series_list])
+            mean_y = np.mean(interp_ys, axis=0)
+            std_y = np.std(interp_ys, axis=0)
+            ax.plot(common_x, mean_y, color=color, linewidth=cfg.main_lw, label=f"{algo} (n={len(series_list)})")
+            ax.fill_between(common_x, mean_y - std_y, mean_y + std_y, color=color, alpha=0.18)
 
-    ax.set_yticks(y_ticks)
-    ax.set_yticklabels(y_labels)
-    ax.set_xlabel("Simulation Time (h)", labelpad=cfg.labelpad)
-    ax.set_ylabel("Supply Chain Resource", labelpad=cfg.labelpad)
-    return _save_fig(fig, out_path, cfg)
+    if heuristic_tpc is not None and np.isfinite(heuristic_tpc):
+        ax.axhline(heuristic_tpc, color="#333333", linestyle="-.", linewidth=cfg.ref_lw, label="Heuristic Baseline")
+    if first_rows:
+        _annotate_schedule_milestones(ax, first_rows, used_x_col, cfg)
 
-
-def _plot_inventory_site_demurrage(
-    trace_data: Dict[str, Any],
-    out_path: Path,
-    cfg: PlotConfig,
-) -> Optional[Path]:
-    events = trace_data.get("events")
-    if not isinstance(events, list) or not events:
-        print("[Plotter] Warning: events missing in best_trace.json; skipping inventory/site time-series plot.")
-        return None
-
-    ts: List[float] = []
-    factory_total: List[float] = []
-    factory_cured: List[float] = []
-    site_buf: List[float] = []
-    site_cap: List[float] = []
-    trucks_site: List[float] = []
-
-    for ev in events:
-        if "t_now" not in ev or "status_counts" not in ev:
-            continue
-        sc = ev.get("status_counts", [])
-        if not isinstance(sc, list) or len(sc) < 6:
-            continue
-        ts.append(_safe_float(ev.get("t_now")))
-        factory_total.append(_safe_float(sc[2]))
-        factory_cured.append(_safe_float(ev.get("is_cured", 0)))
-        site_buf.append(_safe_float(sc[5]))
-        site_cap.append(_safe_float(ev.get("site_cap", 0)))
-        tc = ev.get("truck_counts", [0, 0, 0])
-        trucks_site.append(_safe_float(tc[1] if isinstance(tc, list) and len(tc) > 1 else 0))
-
-    if not ts:
-        print("[Plotter] Warning: no valid time-series points in best_trace.json; skipping.")
-        return None
-
-    fig, axes = plt.subplots(2, 1, figsize=cfg.figsize_tall, sharex=True, constrained_layout=True)
-    ax_top, ax_bot = axes[0], axes[1]
-    style_axes(ax_top, cfg)
-    style_axes(ax_bot, cfg)
-
-    ax_top.step(ts, factory_total, where="post", color="#1f77b4", linewidth=cfg.main_lw, label="Factory Inventory (Total)")
-    ax_top.step(ts, factory_cured, where="post", color="#2ca02c", linewidth=cfg.ref_lw, linestyle="--", label="Factory Cured Ready")
-    ax_top.set_ylabel("Factory Inventory (Items)", labelpad=cfg.labelpad)
-    ax_top.legend(frameon=False, loc="best")
-
-    ax_bot.step(ts, site_buf, where="post", color="#e69f00", linewidth=cfg.main_lw, label="Site Buffer Occupancy")
-    ax_bot.step(ts, site_cap, where="post", color="#d62728", linewidth=cfg.ref_lw, linestyle="--", label="Site Capacity Limit")
-    ax_bot.step(ts, trucks_site, where="post", color="#9467bd", linewidth=cfg.ref_lw, label="Trucks at Site")
-    ax_bot.set_xlabel("Simulation Time (h)", labelpad=cfg.labelpad)
-    ax_bot.set_ylabel("Site Buffer & Trucks (Count)", labelpad=cfg.labelpad)
-    ax_bot.legend(frameon=False, loc="best")
-
-    return _save_fig(fig, out_path, cfg)
+    ax.set_xlabel("Update Iteration" if used_x_col == "update_iter" else "Total Episodes", labelpad=cfg.labelpad)
+    ax.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
 
 
-def plot_run_figures(
-    run_dir: Union[str, Path],
-    style_overrides: Optional[Dict[str, Any]] = None,
+def plot_actor_losses(
+    metrics_csv: Union[str, Path],
+    out_dir: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
 ) -> List[Path]:
-    """Generate single-run publication figures from {run_dir}/logs/ into {run_dir}/figures/."""
-    cfg = apply_plot_style(style_overrides=style_overrides)
-    run_path = Path(run_dir)
-    logs_dir = run_path / "logs"
-    figures_dir = run_path / "figures"
-    figures_dir.mkdir(parents=True, exist_ok=True)
+    """Dynamically scan *_actor_loss columns and output one standalone PNG per agent."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(metrics_csv))
+    x_col = _resolve_x_col(fields)
+    actor_cols = [c for c in fields if c.endswith("_actor_loss")]
+
+    if not rows or not x_col or not actor_cols:
+        print("[SKIP] actor_loss_{agent}.png: missing train_metrics.csv or *_actor_loss columns.")
+        return []
+
     saved: List[Path] = []
+    target_dir = Path(out_dir)
+    for idx, col_name in enumerate(actor_cols):
+        agent_key = col_name[: -len("_actor_loss")].strip("_").lower() or f"agent{idx}"
+        xs, ys = _extract_numeric_series(rows, x_col, col_name)
+        if xs.size == 0:
+            print(f"[SKIP] actor_loss_{agent_key}.png: no valid numeric points.")
+            continue
 
-    metrics_csv = logs_dir / "train_metrics.csv"
-    if metrics_csv.exists():
-        fieldnames, rows = _read_csv_rows(metrics_csv)
-        if rows:
-            p1 = _plot_convergence_dual(rows, fieldnames, figures_dir / "convergence_return_tpc.png", cfg)
-            if p1 is not None:
-                saved.append(p1)
-            p2 = _plot_agent_action_ratios(rows, fieldnames, figures_dir / "agent_action_ratios.png", cfg)
-            if p2 is not None:
-                saved.append(p2)
-    else:
-        print(f"[Plotter] Info: {metrics_csv} not found; skipping training convergence figures.")
-
-    trace_json = logs_dir / "best_trace.json"
-    if trace_json.exists() and trace_json.stat().st_size > 0:
-        try:
-            with trace_json.open("r", encoding="utf-8") as f:
-                trace_data = json.load(f)
-        except Exception as exc:
-            print(f"[Plotter] Warning: failed to parse {trace_json}: {exc}")
-            trace_data = {}
-        if isinstance(trace_data, dict) and trace_data:
-            p3 = _plot_trace_cost_breakdown(trace_data, figures_dir / "cost_breakdown_stacked.png", cfg)
-            if p3 is not None:
-                saved.append(p3)
-            p4 = _plot_gantt(trace_data, figures_dir / "schedule_gantt.png", cfg)
-            if p4 is not None:
-                saved.append(p4)
-            p5 = _plot_inventory_site_demurrage(trace_data, figures_dir / "inventory_site_demurrage_ts.png", cfg)
-            if p5 is not None:
-                saved.append(p5)
-    else:
-        print(f"[Plotter] Info: {trace_json} not found; skipping trace-based figures.")
+        fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+        style_axes(ax, cfg)
+        color = ALGO_PALETTE[idx % len(ALGO_PALETTE)]
+        ax.plot(xs, ys, color=color, linewidth=cfg.main_lw, label=f"{agent_key.upper()} Actor Loss")
+        ax.set_xlabel("Update Iteration" if x_col == "update_iter" else "Total Episodes", labelpad=cfg.labelpad)
+        ax.set_ylabel(f"{agent_key.upper()} Actor Policy Loss (-)", labelpad=cfg.labelpad)
+        ax.legend(frameon=False, loc="best")
+        saved.append(save_figure(fig, target_dir / f"actor_loss_{agent_key}.png", dpi=cfg.dpi))
 
     return saved
 
 
-def _plot_summary_cost_stacked(
-    summary_rows: List[Dict[str, str]],
-    summary_fields: List[str],
-    out_path: Path,
-    cfg: PlotConfig,
+def plot_critic_value_loss(
+    metrics_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
 ) -> Optional[Path]:
-    if "algo_name" not in summary_fields:
-        print("[Plotter] Warning: algo_name missing in benchmark_summary.csv; skipping cost comparison.")
+    """Plot centralized critic value loss curve from train_metrics.csv."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(metrics_csv))
+    x_col = _resolve_x_col(fields)
+    y_col = "critic_loss" if "critic_loss" in fields else ("value_loss" if "value_loss" in fields else "")
+    if not rows or not x_col or not y_col:
+        print("[SKIP] critic_value_loss.png: missing train_metrics.csv or critic_loss column.")
         return None
-    present_specs = [(c, lbl, col) for c, lbl, col in SUMMARY_COST_SPECS if c in summary_fields]
+
+    xs, ys = _extract_numeric_series(rows, x_col, y_col)
+    if xs.size == 0:
+        print("[SKIP] critic_value_loss.png: no valid numeric points.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax, cfg)
+    ax.plot(xs, ys, color="#D55E00", linewidth=cfg.main_lw, label="Critic Value Loss")
+    ax.set_xlabel("Update Iteration" if x_col == "update_iter" else "Total Episodes", labelpad=cfg.labelpad)
+    ax.set_ylabel("Critic Value Loss (-)", labelpad=cfg.labelpad)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def plot_policy_entropy(
+    metrics_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """Plot policy entropy curve from train_metrics.csv."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(metrics_csv))
+    x_col = _resolve_x_col(fields)
+    if not rows or not x_col or "entropy" not in fields:
+        print("[SKIP] policy_entropy.png: missing train_metrics.csv or entropy column.")
+        return None
+
+    xs, ys = _extract_numeric_series(rows, x_col, "entropy")
+    if xs.size == 0:
+        print("[SKIP] policy_entropy.png: no valid numeric points.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax, cfg)
+    ax.plot(xs, ys, color="#9467BD", linewidth=cfg.main_lw, label="Policy Entropy")
+    ax.set_xlabel("Update Iteration" if x_col == "update_iter" else "Total Episodes", labelpad=cfg.labelpad)
+    ax.set_ylabel("Policy Entropy (nats)", labelpad=cfg.labelpad)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+# =============================================================================
+# Category 2 & 4: Comparison, Ablation & Behavior
+# =============================================================================
+def plot_cost_breakdown_stacked(
+    source_path: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """Plot 7-item engineering cost stacked bar chart from benchmark_summary.csv or best_trace.json."""
+    cfg = _resolve_cfg(style)
+    src = Path(source_path)
+    if not src.exists():
+        print(f"[SKIP] cost_breakdown_stacked.png: {src} not found.")
+        return None
+
+    if src.suffix.lower() == ".json":
+        trace_data = _read_json_dict(src)
+        bd = trace_data.get("cost_breakdown")
+        if not isinstance(bd, dict):
+            events = trace_data.get("events")
+            if isinstance(events, list) and events:
+                bd = events[-1].get("cost_breakdown")
+        if not isinstance(bd, dict) or not bd:
+            print("[SKIP] cost_breakdown_stacked.png: cost_breakdown missing in best_trace.json.")
+            return None
+
+        fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+        style_axes(ax, cfg)
+        bottom = 0.0
+        for key, label, color in COST_SERIES_SPECS:
+            val = _safe_float(bd.get(key, 0.0))
+            ax.bar([0], [val], bottom=bottom, width=0.45, color=color, edgecolor="black", linewidth=0.5, label=label)
+            bottom += val
+        fail_pen = _safe_float(trace_data.get("trunc_fail_penalty", 0.0))
+        if fail_pen > 0.0:
+            ax.bar([0], [fail_pen], bottom=bottom, width=0.45, color="#444444", edgecolor="black", linewidth=0.5, label="Fail Penalty")
+        ax.set_xticks([0])
+        ax.set_xticklabels(["Best Solution"])
+        ax.set_xlim(-0.8, 0.8)
+        ax.set_xlabel("Schedule Solution", labelpad=cfg.labelpad)
+        ax.set_ylabel("Cumulative Cost (CNY)", labelpad=cfg.labelpad)
+        ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1.0))
+        return save_figure(fig, out_path, dpi=cfg.dpi)
+
+    fields, rows = _read_csv_rows(src)
+    if not rows or "algo_name" not in fields:
+        print("[SKIP] cost_breakdown_stacked.png: benchmark_summary.csv missing or lacks algo_name.")
+        return None
+    present_specs = [(c, lbl, col) for c, lbl, col in SUMMARY_COST_SPECS if c in fields]
     if not present_specs:
-        print("[Plotter] Warning: cost mean columns missing in benchmark_summary.csv; skipping cost comparison.")
+        print("[SKIP] cost_breakdown_stacked.png: cost mean columns missing.")
         return None
 
     labels = [
         f"{r.get('algo_name', '')}\n({r.get('scenario_name', '')})" if r.get("scenario_name") else r.get("algo_name", "")
-        for r in summary_rows
+        for r in rows
     ]
     x = np.arange(len(labels))
     bottoms = np.zeros(len(labels), dtype=np.float64)
@@ -421,7 +442,7 @@ def _plot_summary_cost_stacked(
     fig, ax = plt.subplots(figsize=cfg.figsize_wide, constrained_layout=True)
     style_axes(ax, cfg)
     for col_name, disp_label, color in present_specs:
-        vals = np.array([_safe_float(r.get(col_name, 0.0)) for r in summary_rows], dtype=np.float64)
+        vals = np.array([_safe_float(r.get(col_name, 0.0)) for r in rows], dtype=np.float64)
         ax.bar(x, vals, bottom=bottoms, width=0.5, color=color, edgecolor="black", linewidth=0.5, label=disp_label)
         bottoms += vals
 
@@ -430,104 +451,542 @@ def _plot_summary_cost_stacked(
     ax.set_xlabel("Algorithm / Scenario", labelpad=cfg.labelpad)
     ax.set_ylabel("Mean Cost Breakdown (CNY)", labelpad=cfg.labelpad)
     ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1.0))
-    return _save_fig(fig, out_path, cfg)
+    return save_figure(fig, out_path, dpi=cfg.dpi)
 
 
-def _plot_summary_tpc_makespan(
-    summary_rows: List[Dict[str, str]],
-    summary_fields: List[str],
-    out_path: Path,
-    cfg: PlotConfig,
+def plot_multi_seed_boxplot(
+    raw_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
 ) -> Optional[Path]:
-    if "algo_name" not in summary_fields or "tpc_mean" not in summary_fields:
-        print("[Plotter] Warning: required columns missing for TPC/Makespan comparison; skipping.")
+    """Plot multi-seed TPC distribution boxplot from benchmark_raw.csv."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(raw_csv))
+    if not rows or "algo_name" not in fields or "tpc" not in fields:
+        print("[SKIP] multi_seed_boxplot.png: benchmark_raw.csv missing or lacks algo_name/tpc.")
         return None
 
-    labels = [r.get("algo_name", "") for r in summary_rows]
-    x = np.arange(len(labels))
-    tpc_mean = np.array([_safe_float(r.get("tpc_mean", 0.0)) for r in summary_rows])
-    tpc_std = np.array([_safe_float(r.get("tpc_std", 0.0)) for r in summary_rows])
-
-    has_ms = "makespan_mean" in summary_fields
-    fig, axes = plt.subplots(1, 2 if has_ms else 1, figsize=cfg.figsize_wide if has_ms else cfg.figsize, constrained_layout=True)
-    ax_l = axes[0] if has_ms else axes
-    style_axes(ax_l, cfg)
-    ax_l.bar(x, tpc_mean, yerr=tpc_std, capsize=4, width=0.5, color="#2B5B84", edgecolor="black", linewidth=0.6)
-    ax_l.set_xticks(x)
-    ax_l.set_xticklabels(labels)
-    ax_l.set_xlabel("Algorithm", labelpad=cfg.labelpad)
-    ax_l.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
-
-    if has_ms:
-        ax_r = axes[1]
-        style_axes(ax_r, cfg)
-        ms_mean = np.array([_safe_float(r.get("makespan_mean", 0.0)) for r in summary_rows])
-        ms_std = np.array([_safe_float(r.get("makespan_std", 0.0)) for r in summary_rows])
-        ax_r.bar(x, ms_mean, yerr=ms_std, capsize=4, width=0.5, color="#E69F00", edgecolor="black", linewidth=0.6)
-        ax_r.set_xticks(x)
-        ax_r.set_xticklabels(labels)
-        ax_r.set_xlabel("Algorithm", labelpad=cfg.labelpad)
-        ax_r.set_ylabel("Makespan (h)", labelpad=cfg.labelpad)
-
-    return _save_fig(fig, out_path, cfg)
-
-
-def _plot_multi_run_convergence(
-    run_dirs: Sequence[Union[str, Path]],
-    out_dir: Path,
-    cfg: PlotConfig,
-) -> List[Path]:
-    saved: List[Path] = []
-    fig_tpc, ax_tpc = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
-    style_axes(ax_tpc, cfg)
-    fig_ret, ax_ret = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
-    style_axes(ax_ret, cfg)
-
-    tpc_count = 0
-    ret_count = 0
-    for rd in run_dirs:
-        rd_path = Path(rd)
-        label = rd_path.name
-        snap_path = rd_path / "config_snapshot.json"
-        if snap_path.exists():
-            try:
-                with snap_path.open("r", encoding="utf-8") as f:
-                    snap = json.load(f)
-                if isinstance(snap, dict) and snap.get("algo_name"):
-                    label = f"{snap['algo_name']} (seed={snap.get('seed', '?')})"
-            except Exception:
-                pass
-
-        csv_path = rd_path / "logs" / "train_metrics.csv"
-        fields, rows = _read_csv_rows(csv_path)
-        if not rows or "update_iter" not in fields:
+    grouped: Dict[str, List[float]] = {}
+    for r in rows:
+        algo = r.get("algo_name", "").strip()
+        val_str = r.get("tpc", "")
+        if not algo or val_str in ("", None):
             continue
-        if "eval_tpc" in fields:
-            xs, ys = _extract_numeric_series(rows, "update_iter", "eval_tpc")
-            if xs.size > 0:
-                ax_tpc.plot(xs, ys, linewidth=cfg.main_lw, label=label)
-                tpc_count += 1
-        if "mean_ep_return" in fields:
-            xs, ys = _extract_numeric_series(rows, "update_iter", "mean_ep_return")
-            if xs.size > 0:
-                ax_ret.plot(xs, ys, linewidth=cfg.main_lw, label=label)
-                ret_count += 1
+        try:
+            val = float(val_str)
+        except ValueError:
+            continue
+        if np.isfinite(val):
+            grouped.setdefault(algo, []).append(val)
 
-    if tpc_count > 0:
-        ax_tpc.set_xlabel("Update Iteration", labelpad=cfg.labelpad)
-        ax_tpc.set_ylabel("Eval True TPC (CNY)", labelpad=cfg.labelpad)
-        ax_tpc.legend(frameon=False, loc="best")
-        saved.append(_save_fig(fig_tpc, out_dir / "comparison_convergence_tpc.png", cfg))
-    else:
-        plt.close(fig_tpc)
+    if not grouped:
+        print("[SKIP] multi_seed_boxplot.png: no valid numeric TPC records.")
+        return None
 
-    if ret_count > 0:
-        ax_ret.set_xlabel("Update Iteration", labelpad=cfg.labelpad)
-        ax_ret.set_ylabel("Mean Episode Return (-)", labelpad=cfg.labelpad)
-        ax_ret.legend(frameon=False, loc="best")
-        saved.append(_save_fig(fig_ret, out_dir / "comparison_convergence_return.png", cfg))
+    labels = sorted(grouped.keys())
+    data = [grouped[k] for k in labels]
+
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax, cfg)
+    bp = ax.boxplot(data, tick_labels=labels, patch_artist=True, widths=0.45)
+    for idx, patch in enumerate(bp["boxes"]):
+        patch.set_facecolor(ALGO_PALETTE[idx % len(ALGO_PALETTE)])
+        patch.set_alpha(0.75)
+        patch.set_linewidth(cfg.axes_linewidth)
+    for median in bp["medians"]:
+        median.set_color("black")
+        median.set_linewidth(cfg.ref_lw)
+
+    ax.set_xlabel("Algorithm", labelpad=cfg.labelpad)
+    ax.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def plot_cost_makespan_pareto(
+    summary_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+    t_deadline: float = 1008.0,
+) -> Optional[Path]:
+    """Plot Cost vs Makespan Pareto scatter with error bars and T_deadline line."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(summary_csv))
+    required = {"algo_name", "tpc_mean", "makespan_mean"}
+    if not rows or not required.issubset(set(fields)):
+        print("[SKIP] cost_makespan_pareto.png: benchmark_summary.csv missing required columns.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax, cfg)
+
+    plotted = 0
+    for idx, r in enumerate(rows):
+        algo = r.get("algo_name", "")
+        scen = r.get("scenario_name", "")
+        label = f"{algo} ({scen})" if scen else algo
+        ms = _safe_float(r.get("makespan_mean"), float("nan"))
+        tpc = _safe_float(r.get("tpc_mean"), float("nan"))
+        if not (np.isfinite(ms) and np.isfinite(tpc)):
+            continue
+        ms_std = _safe_float(r.get("makespan_std", 0.0))
+        tpc_std = _safe_float(r.get("tpc_std", 0.0))
+        color = ALGO_PALETTE[idx % len(ALGO_PALETTE)]
+        ax.errorbar(
+            ms,
+            tpc,
+            xerr=ms_std,
+            yerr=tpc_std,
+            fmt="o",
+            markersize=7,
+            capsize=4,
+            color=color,
+            linewidth=cfg.ref_lw,
+            label=label,
+        )
+        plotted += 1
+
+    if plotted == 0:
+        plt.close(fig)
+        print("[SKIP] cost_makespan_pareto.png: no valid Pareto points.")
+        return None
+
+    ax.axvline(
+        t_deadline,
+        color="#D62728",
+        linestyle="--",
+        linewidth=cfg.ref_lw,
+        label=f"Deadline ({t_deadline:.0f} h)",
+    )
+    ax.set_xlabel("Makespan (h)", labelpad=cfg.labelpad)
+    ax.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def plot_ablation_comparison(
+    summary_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+    ablation_algos: Optional[Sequence[str]] = None,
+) -> Optional[Path]:
+    """Plot ablation variant comparison bar chart from benchmark_summary.csv."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(summary_csv))
+    if not rows or "algo_name" not in fields or "tpc_mean" not in fields:
+        print("[SKIP] ablation_comparison.png: benchmark_summary.csv missing or lacks required columns.")
+        return None
+
+    ablation_keywords = ("ablation", "no_popart", "no_mask", "no_pbrs", "shared_onehot", "mlp", "alpha_", "mode_a")
+    if ablation_algos:
+        allowed = set(ablation_algos)
+        ab_rows = [r for r in rows if r.get("algo_name", "") in allowed]
     else:
-        plt.close(fig_ret)
+        ab_rows = [
+            r for r in rows
+            if any(kw in r.get("algo_name", "").lower() for kw in ablation_keywords)
+        ]
+
+    if len(ab_rows) < 2:
+        print("[SKIP] ablation_comparison.png: fewer than 2 ablation variants present in benchmark_summary.csv.")
+        return None
+
+    labels = [r.get("algo_name", "") for r in ab_rows]
+    means = [_safe_float(r.get("tpc_mean", 0.0)) for r in ab_rows]
+    stds = [_safe_float(r.get("tpc_std", 0.0)) for r in ab_rows]
+    x = np.arange(len(labels))
+
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax, cfg)
+    colors = [ALGO_PALETTE[i % len(ALGO_PALETTE)] for i in range(len(labels))]
+    ax.bar(x, means, yerr=stds, capsize=4, width=0.5, color=colors, edgecolor="black", linewidth=0.6)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_xlabel("Ablation Configuration", labelpad=cfg.labelpad)
+    ax.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def plot_action_distribution(
+    source_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """Plot PA / TA / AA wait/hold/idle ratios from train_metrics.csv or benchmark_summary.csv."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(source_csv))
+    if not rows:
+        print(f"[SKIP] action_distribution.png: {source_csv} missing or empty.")
+        return None
+
+    x_col = _resolve_x_col(fields)
+    if x_col and any(c in fields for c in ("pa_wait_ratio", "ta_hold_ratio", "aa_idle_ratio")):
+        specs = [
+            ("pa_wait_ratio", "PA Wait Ratio", "#2B5B84"),
+            ("ta_hold_ratio", "TA Hold Ratio", "#E69F00"),
+            ("aa_idle_ratio", "AA Idle Ratio", "#2CA02C"),
+        ]
+        fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+        style_axes(ax, cfg)
+        plotted = 0
+        for col_name, label, color in specs:
+            if col_name in fields:
+                xs, ys = _extract_numeric_series(rows, x_col, col_name)
+                if xs.size > 0:
+                    ax.plot(xs, ys * 100.0, color=color, linewidth=cfg.main_lw, label=label)
+                    plotted += 1
+        if plotted == 0:
+            plt.close(fig)
+            print("[SKIP] action_distribution.png: no valid ratio data.")
+            return None
+        ax.set_xlabel("Update Iteration" if x_col == "update_iter" else "Total Episodes", labelpad=cfg.labelpad)
+        ax.set_ylabel("Wait / Hold / Idle Ratio (%)", labelpad=cfg.labelpad)
+        ax.set_ylim(bottom=0.0)
+        ax.legend(frameon=False, loc="best")
+        return save_figure(fig, out_path, dpi=cfg.dpi)
+
+    summary_cols = ("pa_wait_ratio_mean", "ta_hold_ratio_mean", "aa_idle_ratio_mean")
+    if "algo_name" in fields and any(c in fields for c in summary_cols):
+        labels = [r.get("algo_name", "") for r in rows]
+        x = np.arange(len(labels))
+        width = 0.25
+        fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+        style_axes(ax, cfg)
+        offsets = [
+            (-width, "pa_wait_ratio_mean", "PA Wait", "#2B5B84"),
+            (0.0, "ta_hold_ratio_mean", "TA Hold", "#E69F00"),
+            (width, "aa_idle_ratio_mean", "AA Idle", "#2CA02C"),
+        ]
+        for dx, col, disp, color in offsets:
+            if col in fields:
+                vals = [100.0 * _safe_float(r.get(col, 0.0)) for r in rows]
+                ax.bar(x + dx, vals, width=width, color=color, edgecolor="black", linewidth=0.5, label=disp)
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels)
+        ax.set_xlabel("Algorithm", labelpad=cfg.labelpad)
+        ax.set_ylabel("Wait / Hold / Idle Ratio (%)", labelpad=cfg.labelpad)
+        ax.legend(frameon=False, loc="best")
+        return save_figure(fig, out_path, dpi=cfg.dpi)
+
+    print("[SKIP] action_distribution.png: required ratio columns missing.")
+    return None
+
+
+# =============================================================================
+# Category 3 & 5: Physical Mechanism & Generalization / Disturbance
+# =============================================================================
+def plot_pta_synchronized_gantt(
+    trace_json: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """Plot standalone 3-stage synchronized Gantt (PA beds/setup/72h cure, TA trips, AA crane/idle)."""
+    cfg = _resolve_cfg(style)
+    trace_data = _read_json_dict(Path(trace_json))
+    events = trace_data.get("events")
+    if not isinstance(events, list) or not events:
+        print("[SKIP] pta_synchronized_gantt.png: events missing in best_trace.json.")
+        return None
+
+    bed_prod: Dict[int, List[Tuple[float, float]]] = {}
+    bed_setup_pts: Dict[int, List[float]] = {}
+    cure_spans: List[Tuple[float, float]] = []
+    ta_trips: List[Tuple[float, float]] = []
+    crane_work: List[Tuple[float, float]] = []
+    crane_idle: List[Tuple[float, float]] = []
+
+    active_beds: Dict[int, Tuple[float, int]] = {}
+    prev_bed_mold: Dict[int, int] = {}
+    uncured_start: Dict[int, float] = {}
+    active_crane_start: Optional[float] = None
+    crane_activated = False
+    idle_start: Optional[float] = None
+
+    for ev in events:
+        t_now = _safe_float(ev.get("t_now", 0.0))
+
+        bed_state = ev.get("bed_state")
+        bed_item = ev.get("bed_item")
+        bed_mold = ev.get("bed_mold")
+        if isinstance(bed_state, list) and isinstance(bed_item, list):
+            for b_idx, b_st in enumerate(bed_state):
+                bed_prod.setdefault(b_idx, [])
+                bed_setup_pts.setdefault(b_idx, [])
+                item_id = int(bed_item[b_idx]) if b_idx < len(bed_item) else -1
+                if int(b_st) == 1 and item_id >= 0:
+                    if b_idx not in active_beds:
+                        active_beds[b_idx] = (t_now, item_id)
+                        if isinstance(bed_mold, list) and b_idx < len(bed_mold):
+                            m_val = int(bed_mold[b_idx])
+                            if b_idx in prev_bed_mold and prev_bed_mold[b_idx] != m_val:
+                                bed_setup_pts[b_idx].append(t_now)
+                            prev_bed_mold[b_idx] = m_val
+                else:
+                    if b_idx in active_beds:
+                        t_start, _ = active_beds.pop(b_idx)
+                        if t_now > t_start:
+                            bed_prod[b_idx].append((t_start, t_now - t_start))
+
+        item_status = ev.get("item_status")
+        item_cured = ev.get("item_is_cured")
+        if isinstance(item_status, list) and isinstance(item_cured, list):
+            for i_idx, (st_val, cured_val) in enumerate(zip(item_status, item_cured)):
+                if int(st_val) == 2 and not bool(cured_val):
+                    if i_idx not in uncured_start:
+                        uncured_start[i_idx] = t_now
+                elif i_idx in uncured_start and (bool(cured_val) or int(st_val) > 2):
+                    c_start = uncured_start.pop(i_idx)
+                    if t_now > c_start:
+                        cure_spans.append((c_start, t_now - c_start))
+
+        if ev.get("active_agent") == "TA" and ev.get("action") not in (None, 0):
+            ta_trips.append((t_now, 0.8))
+
+        crane_busy = ev.get("crane_busy")
+        if crane_busy is not None:
+            if bool(crane_busy):
+                crane_activated = True
+                if idle_start is not None:
+                    if t_now > idle_start:
+                        crane_idle.append((idle_start, t_now - idle_start))
+                    idle_start = None
+                if active_crane_start is None:
+                    active_crane_start = t_now
+            else:
+                if active_crane_start is not None:
+                    if t_now > active_crane_start:
+                        crane_work.append((active_crane_start, t_now - active_crane_start))
+                    active_crane_start = None
+                if crane_activated and idle_start is None:
+                    idle_start = t_now
+
+    lanes: List[Tuple[str, List[Tuple[float, float]], str]] = []
+    for b_idx in sorted(bed_prod.keys()):
+        if bed_prod[b_idx]:
+            lanes.append((f"PA Bed {b_idx}", bed_prod[b_idx], "#2B5B84"))
+    if cure_spans:
+        lanes.append(("PA 72h Curing", cure_spans, "#7FB3D5"))
+    if ta_trips:
+        lanes.append(("TA Dispatch", ta_trips, "#E69F00"))
+    if crane_work:
+        lanes.append(("AA Crane Hoist", crane_work, "#2CA02C"))
+    if crane_idle:
+        lanes.append(("AA Crane Idle", crane_idle, "#CC79A7"))
+
+    if not lanes:
+        print("[SKIP] pta_synchronized_gantt.png: no Gantt intervals reconstructed.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize_wide, constrained_layout=True)
+    style_axes(ax, cfg)
+    y_ticks: List[int] = []
+    y_labels: List[str] = []
+    for idx, (label, spans, color) in enumerate(lanes):
+        ax.broken_barh(spans, (idx - 0.35, 0.7), facecolors=color, edgecolors="black", linewidth=0.35, alpha=0.88)
+        y_ticks.append(idx)
+        y_labels.append(label)
+        if label.startswith("PA Bed "):
+            b_idx = int(label.split()[-1])
+            pts = bed_setup_pts.get(b_idx, [])
+            if pts:
+                ax.scatter(pts, [idx] * len(pts), marker="D", color="#D55E00", s=24, zorder=5)
+
+    ax.set_yticks(y_ticks)
+    ax.set_yticklabels(y_labels)
+    ax.set_xlabel("Simulation Time (h)", labelpad=cfg.labelpad)
+    ax.set_ylabel("Supply Chain Stage", labelpad=cfg.labelpad)
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def plot_physical_state_trajectory(
+    trace_json: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """Plot factory inventory, site buffer (with C_site_max red line), and site trucks over time."""
+    cfg = _resolve_cfg(style)
+    trace_data = _read_json_dict(Path(trace_json))
+    events = trace_data.get("events")
+    if not isinstance(events, list) or not events:
+        print("[SKIP] physical_state_trajectory.png: events missing in best_trace.json.")
+        return None
+
+    ts: List[float] = []
+    factory_total: List[float] = []
+    site_buf: List[float] = []
+    site_cap: List[float] = []
+    trucks_site: List[float] = []
+
+    for ev in events:
+        sc = ev.get("status_counts")
+        if "t_now" not in ev or not isinstance(sc, list) or len(sc) < 6:
+            continue
+        ts.append(_safe_float(ev.get("t_now")))
+        factory_total.append(_safe_float(sc[2]))
+        site_buf.append(_safe_float(sc[5]))
+        site_cap.append(_safe_float(ev.get("site_cap", 0)))
+        tc = ev.get("truck_counts", [0, 0, 0])
+        trucks_site.append(_safe_float(tc[1] if isinstance(tc, list) and len(tc) > 1 else 0))
+
+    if not ts:
+        print("[SKIP] physical_state_trajectory.png: no valid trajectory points.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize_wide, constrained_layout=True)
+    style_axes(ax, cfg)
+    ax.step(ts, factory_total, where="post", color="#2B5B84", linewidth=cfg.main_lw, label="Factory Inventory (Items)")
+    ax.step(ts, site_buf, where="post", color="#E69F00", linewidth=cfg.main_lw, label="Site Buffer Occupancy (Items)")
+    ax.step(ts, trucks_site, where="post", color="#9467BD", linewidth=cfg.ref_lw, label="Trucks at Site (Count)")
+    ax.step(ts, site_cap, where="post", color="#D62728", linewidth=cfg.ref_lw, linestyle="--", label=r"Site Capacity Limit ($C_{\mathrm{site,max}}$)")
+
+    ax.set_xlabel("Simulation Time (h)", labelpad=cfg.labelpad)
+    ax.set_ylabel("Inventory / Buffer / Truck Count (-)", labelpad=cfg.labelpad)
+    ax.set_ylim(bottom=0.0)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def _parse_scale_size(scenario_name: str) -> Optional[int]:
+    m = re.search(r"(\d+)", scenario_name)
+    return int(m.group(1)) if m else None
+
+
+def plot_scale_runtime_dual_axis(
+    summary_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """Plot multi-scale (26/30/60/120/180) TPC and inference runtime with twinx()."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(summary_csv))
+    required = {"scenario_name", "tpc_mean", "inference_time_s_mean"}
+    if not rows or not required.issubset(set(fields)):
+        print("[SKIP] scale_runtime_dual_axis.png: benchmark_summary.csv missing required columns.")
+        return None
+
+    scale_points: Dict[int, List[Tuple[float, float]]] = {}
+    for r in rows:
+        n_items = _parse_scale_size(r.get("scenario_name", ""))
+        if n_items is None:
+            continue
+        tpc = _safe_float(r.get("tpc_mean"), float("nan"))
+        rt = _safe_float(r.get("inference_time_s_mean"), float("nan"))
+        if np.isfinite(tpc) and np.isfinite(rt):
+            scale_points.setdefault(n_items, []).append((tpc, rt))
+
+    if len(scale_points) < 2:
+        print("[SKIP] scale_runtime_dual_axis.png: fewer than 2 problem scales available.")
+        return None
+
+    scales = sorted(scale_points.keys())
+    tpc_vals = [float(np.mean([p[0] for p in scale_points[s]])) for s in scales]
+    rt_vals = [float(np.mean([p[1] for p in scale_points[s]])) for s in scales]
+
+    fig, ax1 = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax1, cfg)
+    ax2 = ax1.twinx()
+    style_axes(ax2, cfg, show_right_spine=True)
+
+    l1 = ax1.plot(scales, tpc_vals, color="#2B5B84", linewidth=cfg.main_lw, marker="o", label="Total Project Cost (CNY)")
+    l2 = ax2.plot(scales, rt_vals, color="#D55E00", linewidth=cfg.ref_lw, linestyle="--", marker="s", label="Inference Time (s)")
+
+    ax1.set_xlabel("Problem Scale (Items)", labelpad=cfg.labelpad)
+    ax1.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
+    ax2.set_ylabel("Single-Episode Runtime (s)", labelpad=cfg.labelpad)
+    ax1.set_xticks(scales)
+
+    lines = l1 + l2
+    labels = [l.get_label() for l in lines]
+    ax1.legend(lines, labels, frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def plot_disturbance_tail_risk(
+    raw_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """Plot empirical CDF of TPC under disturbance scenarios with 95% CVaR marker."""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(raw_csv))
+    if not rows or "algo_name" not in fields or "tpc" not in fields:
+        print("[SKIP] disturbance_tail_risk.png: benchmark_raw.csv missing required columns.")
+        return None
+
+    disturb_kws = ("disturb", "qc", "noise", "delay", "stochastic")
+    grouped: Dict[str, List[float]] = {}
+    for r in rows:
+        scen = r.get("scenario_name", "").lower()
+        mode = r.get("eval_mode", "").lower()
+        if not (any(k in scen for k in disturb_kws) or any(k in mode for k in disturb_kws)):
+            continue
+        algo = r.get("algo_name", "").strip()
+        val = _safe_float(r.get("tpc"), float("nan"))
+        if algo and np.isfinite(val):
+            grouped.setdefault(algo, []).append(val)
+
+    if not grouped:
+        print("[SKIP] disturbance_tail_risk.png: no disturbance scenario records found.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax, cfg)
+    for idx, (algo, vals) in enumerate(sorted(grouped.items())):
+        arr = np.sort(np.asarray(vals, dtype=np.float64))
+        cdf = np.arange(1, len(arr) + 1, dtype=np.float64) / float(len(arr))
+        color = ALGO_PALETTE[idx % len(ALGO_PALETTE)]
+        q95_idx = max(0, int(np.ceil(0.95 * len(arr))) - 1)
+        cvar95 = float(np.mean(arr[q95_idx:]))
+        ax.step(arr, cdf, where="post", color=color, linewidth=cfg.main_lw, label=f"{algo} (CVaR95={cvar95:.0f})")
+
+    ax.axhline(0.95, color="#D62728", linestyle="--", linewidth=cfg.ref_lw, label="95th Percentile")
+    ax.set_xlabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
+    ax.set_ylabel("Cumulative Probability (-)", labelpad=cfg.labelpad)
+    ax.set_ylim(0.0, 1.05)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+# =============================================================================
+# Dual Entrypoints & CLI
+# =============================================================================
+def plot_run_figures(
+    run_dir: Union[str, Path],
+    style_overrides: Optional[Dict[str, Any]] = None,
+) -> List[Path]:
+    """Generate single-run standalone figures from {run_dir}/logs/ into {run_dir}/figures/."""
+    cfg = _resolve_cfg(style_overrides)
+    run_path = Path(run_dir)
+    logs_dir = run_path / "logs"
+    figures_dir = run_path / "figures"
+    figures_dir.mkdir(parents=True, exist_ok=True)
+    saved: List[Path] = []
+
+    metrics_csv = logs_dir / "train_metrics.csv"
+    if metrics_csv.exists():
+        for res in (
+            plot_convergence_return([run_path], figures_dir / "convergence_return.png", cfg),
+            plot_convergence_tpc([run_path], figures_dir / "convergence_tpc.png", cfg),
+            plot_critic_value_loss(metrics_csv, figures_dir / "critic_value_loss.png", cfg),
+            plot_policy_entropy(metrics_csv, figures_dir / "policy_entropy.png", cfg),
+            plot_action_distribution(metrics_csv, figures_dir / "action_distribution.png", cfg),
+        ):
+            if res is not None:
+                saved.append(res)
+        saved.extend(plot_actor_losses(metrics_csv, figures_dir, cfg))
+    else:
+        print(f"[SKIP] {metrics_csv} not found; skipping training curve figures.")
+
+    trace_json = logs_dir / "best_trace.json"
+    if trace_json.exists():
+        for res in (
+            plot_cost_breakdown_stacked(trace_json, figures_dir / "cost_breakdown_stacked.png", cfg),
+            plot_pta_synchronized_gantt(trace_json, figures_dir / "pta_synchronized_gantt.png", cfg),
+            plot_physical_state_trajectory(trace_json, figures_dir / "physical_state_trajectory.png", cfg),
+        ):
+            if res is not None:
+                saved.append(res)
+    else:
+        print(f"[SKIP] {trace_json} not found; skipping trace figures.")
 
     return saved
 
@@ -537,40 +996,51 @@ def plot_benchmark_comparison(
     out_dir: Union[str, Path] = "results/comparison_figures",
     run_dirs: Optional[Sequence[Union[str, Path]]] = None,
     style_overrides: Optional[Dict[str, Any]] = None,
+    t_deadline: float = 1008.0,
+    ablation_algos: Optional[Sequence[str]] = None,
 ) -> List[Path]:
     """Generate cross-algorithm comparison figures from benchmark CSVs and optional run_dirs."""
-    cfg = apply_plot_style(style_overrides=style_overrides)
+    cfg = _resolve_cfg(style_overrides)
     res_path = Path(results_dir)
     target_dir = Path(out_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     saved: List[Path] = []
 
     summary_csv = res_path / "benchmark_summary.csv"
-    summary_fields, summary_rows = _read_csv_rows(summary_csv)
-    if summary_rows:
-        p_cost = _plot_summary_cost_stacked(summary_rows, summary_fields, target_dir / "comparison_cost_breakdown.png", cfg)
-        if p_cost is not None:
-            saved.append(p_cost)
-        p_tpc = _plot_summary_tpc_makespan(summary_rows, summary_fields, target_dir / "comparison_tpc_makespan.png", cfg)
-        if p_tpc is not None:
-            saved.append(p_tpc)
-    else:
-        print(f"[Plotter] Info: {summary_csv} missing or empty; skipping summary comparison plots.")
+    raw_csv = res_path / "benchmark_raw.csv"
+
+    for res in (
+        plot_cost_breakdown_stacked(summary_csv, target_dir / "cost_breakdown_stacked.png", cfg),
+        plot_multi_seed_boxplot(raw_csv, target_dir / "multi_seed_boxplot.png", cfg),
+        plot_cost_makespan_pareto(summary_csv, target_dir / "cost_makespan_pareto.png", cfg, t_deadline=t_deadline),
+        plot_ablation_comparison(summary_csv, target_dir / "ablation_comparison.png", cfg, ablation_algos=ablation_algos),
+        plot_action_distribution(summary_csv, target_dir / "action_distribution.png", cfg),
+        plot_scale_runtime_dual_axis(summary_csv, target_dir / "scale_runtime_dual_axis.png", cfg),
+        plot_disturbance_tail_risk(raw_csv, target_dir / "disturbance_tail_risk.png", cfg),
+    ):
+        if res is not None:
+            saved.append(res)
 
     if run_dirs:
-        saved.extend(_plot_multi_run_convergence(run_dirs, target_dir, cfg))
+        for res in (
+            plot_convergence_return(run_dirs, target_dir / "convergence_return.png", cfg),
+            plot_convergence_tpc(run_dirs, target_dir / "convergence_tpc.png", cfg),
+        ):
+            if res is not None:
+                saved.append(res)
 
     return saved
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate publication-grade OMW figures.")
-    parser.add_argument("--run-dir", type=str, default="", help="Single run directory under results/.")
+    parser = argparse.ArgumentParser(description="Generate standalone publication-grade OMW figures.")
+    parser.add_argument("--run_dir", "--run-dir", dest="run_dir", type=str, default="", help="Single run directory under results/.")
     parser.add_argument("--compare", action="store_true", help="Generate cross-algorithm benchmark comparison figures.")
-    parser.add_argument("--results-dir", type=str, default="results", help="Root results directory.")
-    parser.add_argument("--out-dir", type=str, default="results/comparison_figures", help="Output dir for comparison figures.")
-    parser.add_argument("--run-dirs", nargs="*", default=None, help="Optional run dirs for convergence overlay.")
+    parser.add_argument("--results_dir", "--results-dir", dest="results_dir", type=str, default="results", help="Root results directory.")
+    parser.add_argument("--out_dir", "--out-dir", dest="out_dir", type=str, default="results/comparison_figures", help="Output dir for comparison figures.")
+    parser.add_argument("--run_dirs", "--run-dirs", dest="run_dirs", nargs="*", default=None, help="Optional run dirs for multi-algorithm convergence.")
     parser.add_argument("--dpi", type=int, default=600, help="Export DPI (600-1200).")
+    parser.add_argument("--t_deadline", "--t-deadline", dest="t_deadline", type=float, default=1008.0, help="Deadline reference line in hours.")
     args = parser.parse_args()
 
     overrides: Dict[str, Any] = {"dpi": args.dpi}
@@ -583,6 +1053,7 @@ def main() -> None:
             out_dir=args.out_dir,
             run_dirs=args.run_dirs,
             style_overrides=overrides,
+            t_deadline=args.t_deadline,
         )
         print(f"[Plotter] Generated {len(outs)} comparison figure(s) in {args.out_dir}")
 

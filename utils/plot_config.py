@@ -1,10 +1,12 @@
 """Centralized, overridable publication-grade Matplotlib style configuration."""
 
 from dataclasses import asdict, dataclass, replace
-from typing import Any, Dict, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple, Union
 
 import matplotlib as mpl
 from matplotlib import font_manager
+import matplotlib.pyplot as plt
 
 
 @dataclass
@@ -17,7 +19,7 @@ class PlotConfig:
     font_size: float = 12.0
 
     # Axes & ticks
-    axis_linewidth: float = 0.8
+    axes_linewidth: float = 0.8
     tick_length: float = 4.5  # tunable 4~5 pt
     tick_width: float = 0.8
     labelpad: float = 12.0  # tunable 10~15 pt
@@ -57,22 +59,35 @@ def merge_plot_config(
     cfg = base if base is not None else PlotConfig()
     if not style_overrides:
         return cfg
+    normalized = dict(style_overrides)
+    if "axis_linewidth" in normalized and "axes_linewidth" not in normalized:
+        normalized["axes_linewidth"] = normalized.pop("axis_linewidth")
     valid_keys = set(asdict(cfg).keys())
-    filtered = {k: v for k, v in style_overrides.items() if k in valid_keys}
-    if "figsize" in filtered and isinstance(filtered["figsize"], list):
-        filtered["figsize"] = tuple(filtered["figsize"])
-    if "figsize_wide" in filtered and isinstance(filtered["figsize_wide"], list):
-        filtered["figsize_wide"] = tuple(filtered["figsize_wide"])
-    if "figsize_tall" in filtered and isinstance(filtered["figsize_tall"], list):
-        filtered["figsize_tall"] = tuple(filtered["figsize_tall"])
+    filtered = {k: v for k, v in normalized.items() if k in valid_keys}
+    for key in ("figsize", "figsize_wide", "figsize_tall"):
+        if key in filtered and isinstance(filtered[key], list):
+            filtered[key] = tuple(filtered[key])
     return replace(cfg, **filtered)
 
 
-def apply_plot_style(
-    cfg: Optional[PlotConfig] = None,
+def get_plot_style(
     style_overrides: Optional[Dict[str, Any]] = None,
-) -> PlotConfig:
-    """Apply publication style to Matplotlib rcParams and return the active PlotConfig."""
+) -> Dict[str, Any]:
+    """Return the resolved publication style dictionary with optional overrides."""
+    cfg = merge_plot_config(None, style_overrides)
+    style = asdict(cfg)
+    style["axis_linewidth"] = cfg.axes_linewidth
+    style["resolved_font"] = resolve_font_family(
+        cfg.preferred_font, cfg.fallback_font
+    )
+    return style
+
+
+def apply_plot_style(
+    style_overrides: Optional[Dict[str, Any]] = None,
+    cfg: Optional[PlotConfig] = None,
+) -> Dict[str, Any]:
+    """Apply publication style to Matplotlib rcParams and return active style dict."""
     active = merge_plot_config(cfg, style_overrides)
     chosen_font = resolve_font_family(active.preferred_font, active.fallback_font)
 
@@ -86,7 +101,7 @@ def apply_plot_style(
             "xtick.labelsize": active.font_size,
             "ytick.labelsize": active.font_size,
             "legend.fontsize": max(9.0, active.font_size - 1.0),
-            "axes.linewidth": active.axis_linewidth,
+            "axes.linewidth": active.axes_linewidth,
             "xtick.major.size": active.tick_length,
             "ytick.major.size": active.tick_length,
             "xtick.major.width": active.tick_width,
@@ -103,13 +118,26 @@ def apply_plot_style(
             "mathtext.fontset": "stix",
         }
     )
-    return active
+    out = asdict(active)
+    out["axis_linewidth"] = active.axes_linewidth
+    out["resolved_font"] = chosen_font
+    return out
 
 
-def style_axes(ax: Any, cfg: PlotConfig) -> None:
+def style_axes(
+    ax: Any,
+    style: Union[PlotConfig, Dict[str, Any]],
+    show_right_spine: bool = False,
+) -> None:
     """Enforce spine width, tick length, and subtle grid on an Axes instance."""
-    for spine_name in ("left", "bottom"):
-        ax.spines[spine_name].set_linewidth(cfg.axis_linewidth)
+    cfg = merge_plot_config(None, style) if isinstance(style, dict) else style
+    spines_to_style = ("left", "bottom", "right") if show_right_spine else ("left", "bottom")
+    for spine_name in spines_to_style:
+        ax.spines[spine_name].set_visible(True)
+        ax.spines[spine_name].set_linewidth(cfg.axes_linewidth)
+    if not show_right_spine:
+        ax.spines["right"].set_visible(False)
+    ax.spines["top"].set_visible(False)
     ax.tick_params(
         axis="both",
         which="major",
@@ -117,5 +145,24 @@ def style_axes(ax: Any, cfg: PlotConfig) -> None:
         width=cfg.tick_width,
         labelsize=cfg.font_size,
     )
-    ax.grid(True, linestyle=cfg.grid_linestyle, alpha=cfg.grid_alpha, linewidth=0.6)
-    ax.set_axisbelow(True)
+    if not show_right_spine:
+        ax.grid(True, linestyle=cfg.grid_linestyle, alpha=cfg.grid_alpha, linewidth=0.6)
+        ax.set_axisbelow(True)
+
+
+def save_figure(
+    fig: plt.Figure,
+    out_path: Union[str, Path],
+    dpi: Optional[int] = None,
+) -> Path:
+    """Enforce no-title iron rule, save figure to disk, and close it."""
+    if getattr(fig, "_suptitle", None) is not None:
+        fig._suptitle.set_text("")
+    for ax in fig.get_axes():
+        ax.set_title("")
+    target = Path(out_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    save_dpi = int(dpi if dpi is not None else mpl.rcParams.get("savefig.dpi", 600))
+    fig.savefig(target, dpi=save_dpi, bbox_inches="tight")
+    plt.close(fig)
+    return target
