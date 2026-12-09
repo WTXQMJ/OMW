@@ -3,9 +3,11 @@
 import argparse
 from dataclasses import asdict
 from datetime import datetime
+import json
 from pathlib import Path
 import random
 import time
+from typing import Any, Dict, List
 
 import numpy as np
 import torch
@@ -42,7 +44,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--rollout-episodes", type=int, default=16, help="每次 PPO 更新采集的完整回合数。")
     parser.add_argument("--ppo-epochs", type=int, default=5, help="每次更新的 PPO epoch 数。")
     parser.add_argument("--target-kl", type=float, default=0.02, help="KL 早停阈值（<=0 关闭）。")
-    parser.add_argument("--seed", type=int, default=0, help="随机种子。")
+    parser.add_argument("--seed", type=int, default=0, help="单次运行随机种子。")
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=None,
+        help="多随机种子列表（如 --seeds 0 1 2；设置后覆盖 --seed）。",
+    )
     parser.add_argument("--alpha-init", type=float, default=0.2, help="初始 PBRS 势能引导系数。")
     parser.add_argument(
         "--critic-mode",
@@ -77,6 +86,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--resume", type=str, default="", help="恢复训练的检查点路径。")
     parser.add_argument("--no-csv", action="store_true", help="终评跳过写入 benchmark CSV。")
+    parser.add_argument("--auto-plot", action="store_true", help="单种子终评后自动调用 plotter 输出单跑诊断图。")
     parser.add_argument("--wandb", action="store_true", help="启用 Weights & Biases 记录。")
     return parser.parse_args()
 
@@ -90,14 +100,13 @@ def set_global_seeds(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def main() -> None:
-    """执行定型期 MAPPO 训练、三道护栏体检与终评唯一主表落盘。"""
-    args = parse_args()
-    set_global_seeds(args.seed)
+def _train_single_seed(args: argparse.Namespace, seed: int) -> Dict[str, Any]:
+    """执行单随机种子定型期 MAPPO 训练、三道护栏体检与终评唯一主表落盘。"""
+    set_global_seeds(seed)
 
     scenario = load_scenario_json(args.scenario)
     resolved_scenario_name = args.scenario_name or scenario.name
-    resolved_run_name = args.run_name or f"{args.algo_name}_{resolved_scenario_name}_s{args.seed}"
+    resolved_run_name = args.run_name or f"{args.algo_name}_{resolved_scenario_name}_s{seed}"
     results_dir = Path(args.results_dir)
 
     env_cfg = apply_scenario_cost_rates(
@@ -113,7 +122,7 @@ def main() -> None:
         target_kl=args.target_kl,
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
-        seed=args.seed,
+        seed=seed,
         eval_interval=args.eval_interval,
         eval_episodes=args.eval_episodes,
         save_interval=args.save_interval,
@@ -360,7 +369,7 @@ def main() -> None:
     final_policy = MAPPOPolicy.from_checkpoint(
         final_ckpt, env_cfg=env_cfg, train_cfg=train_cfg, device=policy.device
     )
-    evaluate_policy(
+    final_summary = evaluate_policy(
         policy=final_policy,
         scenario=scenario,
         env_cfg=env_cfg,
@@ -377,9 +386,58 @@ def main() -> None:
     )
 
     logger.close()
+
+    if args.auto_plot:
+        from utils.plotter import plot_run_figures
+
+        plot_run_figures(run_paths.run_dir)
     print(
-        f"[Train] Finished in {time.perf_counter() - t0:.1f}s. "
-        f"Best eval TPC={best_eval_tpc:.2f} | Rollbacks={runtime_guard.rollback_count}"
+        f"[Train] Seed {seed} finished in {time.perf_counter() - t0:.1f}s. "
+        f"Best eval TPC={final_summary['mean_tpc']:.2f} | "
+        f"Comp={final_summary['completion_rate'] * 100:.1f}% | "
+        f"Rollbacks={runtime_guard.rollback_count}"
+    )
+    return {
+        "seed": seed,
+        "run_dir": str(run_paths.run_dir),
+        "tpc": float(final_summary["mean_tpc"]),
+        "completion_rate": float(final_summary["completion_rate"]),
+        "makespan": float(final_summary["mean_makespan_h"]),
+        "pa_wait_ratio": float(final_summary["pa_wait_ratio"]),
+        "ta_hold_ratio": float(final_summary["ta_hold_ratio"]),
+        "aa_idle_ratio": float(final_summary["aa_idle_ratio"]),
+        "rollbacks": int(runtime_guard.rollback_count),
+    }
+
+
+def main() -> None:
+    """支持单种子或多种子顺序运行的定型期 MAPPO 训练与 Gate-M 体检汇总入口。"""
+    args = parse_args()
+    seed_list: List[int] = list(args.seeds) if args.seeds is not None else [int(args.seed)]
+    seed_results: List[Dict[str, Any]] = []
+    for s in seed_list:
+        seed_results.append(_train_single_seed(args, int(s)))
+
+    # 多种子实测完成后打印 Gate-M (M2/M3) 快速体检摘要
+    tpcs = [r["tpc"] for r in seed_results]
+    comps = [r["completion_rate"] for r in seed_results]
+    max_wait = max(
+        max(r["pa_wait_ratio"], r["ta_hold_ratio"], r["aa_idle_ratio"])
+        for r in seed_results
+    )
+    best_rule_str = ""
+    br_cfg = PROJECT_ROOT / "configs" / "best_rule_config.json"
+    if br_cfg.exists():
+        with br_cfg.open("r", encoding="utf-8") as f:
+            br = json.load(f)
+        br_tpc = float(br.get("tpc", float("nan")))
+        if np.isfinite(br_tpc):
+            best_rule_str = f" | Best-Rule TPC={br_tpc:.2f} (beats_best_rule={float(np.mean(tpcs)) < br_tpc})"
+
+    print(
+        f"[Gate-M Summary] seeds={seed_list} | rollout_ep={args.rollout_episodes} | "
+        f"TPC={float(np.mean(tpcs)):.2f} +/- {float(np.std(tpcs)):.2f} | "
+        f"min_Comp={min(comps) * 100:.1f}% | max_Wait/Hold/Idle={max_wait * 100:.1f}%{best_rule_str}"
     )
 
 

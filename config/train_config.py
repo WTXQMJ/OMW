@@ -18,9 +18,9 @@ class TrainConfig:
     hidden_dims: Tuple[int, ...] = (128, 128)
     activation: str = "tanh"
 
-    # Rollout & Trajectory Collection
+    # Rollout & Trajectory Collection (Gate-M 调试初值，待 CP-1B.2 实测拐点后正式锁定)
     rollout_episodes: int = 16
-    total_episodes: int = 500
+    total_episodes: int = 2000
     gamma: float = 0.99
     gae_lambda: float = 0.95
 
