@@ -125,7 +125,8 @@ class AsyncMAPPOBuffer:
             gae = 0.0
             for t in reversed(range(n_steps)):
                 if t == n_steps - 1:
-                    next_non_terminal = 0.0 if (done_arr[t] > 0.5 and terminated) else (1.0 - done_arr[t])
+                    # 仅 terminated=True 置 0；truncated=True (步数保险丝) 必须保留 Critic Bootstrap
+                    next_non_terminal = 0.0 if terminated else 1.0
                     next_val = bootstrap
                 else:
                     next_non_terminal = 1.0 - done_arr[t]

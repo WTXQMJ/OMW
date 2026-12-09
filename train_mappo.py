@@ -1,4 +1,4 @@
-"""Main training entry point for MAPPO on the 26-item OMW benchmark."""
+"""MAPPO 定型期训练入口：支持外部 JSON 算例、OMWAECEnv、三道公共护栏与终评唯一主表落盘。"""
 
 import argparse
 from dataclasses import asdict
@@ -11,49 +11,78 @@ import numpy as np
 import torch
 
 from algo.mappo_trainer import MAPPOPolicy, MAPPOTrainer
-from config.env_config import EnvConfig, create_run_dir, save_config_snapshot
-from config.scenario_schema import build_default_26_item_scenario
+from config.env_config import (
+    EnvConfig,
+    PROJECT_ROOT,
+    RESULTS_DIR,
+    create_run_dir,
+    save_config_snapshot,
+)
+from config.scenario_schema import apply_scenario_cost_rates, load_scenario_json
 from config.train_config import TrainConfig
-from env.omw_env import OMWEnv
+from env_wrappers.omw_aec_env import OMWAECEnv
 from eval_runner import evaluate_policy, export_deterministic_trace
 from utils.logger import BenchmarkLogger
+from utils.runtime_guard import DegeneracyMonitor, RuntimeGuard
+
+
+DEFAULT_SCENARIO_PATH: Path = PROJECT_ROOT / "configs" / "scenarios" / "base_26.json"
 
 
 def parse_args() -> argparse.Namespace:
+    """解析 MAPPO 训练命令行参数。"""
     parser = argparse.ArgumentParser(description="Train MAPPO on OMW supply chain.")
-    parser.add_argument("--episodes", type=int, default=500, help="Total training episodes.")
-    parser.add_argument("--rollout-episodes", type=int, default=16, help="Episodes per PPO update.")
-    parser.add_argument("--seed", type=int, default=42, help="Base random seed.")
-    parser.add_argument("--alpha-init", type=float, default=0.2, help="Initial PBRS shaping weight.")
+    parser.add_argument(
+        "--scenario",
+        type=str,
+        default=str(DEFAULT_SCENARIO_PATH),
+        help="外部算例 JSON 路径（默认 configs/scenarios/base_26.json）。",
+    )
+    parser.add_argument("--episodes", type=int, default=2000, help="总训练回合数。")
+    parser.add_argument("--rollout-episodes", type=int, default=16, help="每次 PPO 更新采集的完整回合数。")
+    parser.add_argument("--ppo-epochs", type=int, default=5, help="每次更新的 PPO epoch 数。")
+    parser.add_argument("--target-kl", type=float, default=0.02, help="KL 早停阈值（<=0 关闭）。")
+    parser.add_argument("--seed", type=int, default=0, help="随机种子。")
+    parser.add_argument("--alpha-init", type=float, default=0.2, help="初始 PBRS 势能引导系数。")
     parser.add_argument(
         "--critic-mode",
         type=str,
         default="multi_head",
         choices=["multi_head", "shared_onehot"],
-        help="Centralized critic architecture.",
+        help="集中式 Critic 架构。",
     )
     parser.add_argument(
         "--actor-arch",
         type=str,
         default="shared_scorer",
         choices=["shared_scorer", "mlp"],
-        help="PA actor network architecture.",
+        help="PA Actor 网络架构。",
     )
-    parser.add_argument("--no-popart", action="store_true", help="Disable PopArt normalization.")
-    parser.add_argument("--lr-actor", type=float, default=3e-4, help="Actor learning rate.")
-    parser.add_argument("--lr-critic", type=float, default=5e-4, help="Critic learning rate.")
-    parser.add_argument("--eval-interval", type=int, default=32, help="Eval frequency in episodes.")
-    parser.add_argument("--eval-episodes", type=int, default=10, help="Seeds per evaluation.")
-    parser.add_argument("--save-interval", type=int, default=64, help="Checkpoint save frequency.")
-    parser.add_argument("--algo-name", type=str, default="mappo", help="Algorithm name for run archiving.")
-    parser.add_argument("--scenario-name", type=str, default="26_item", help="Scenario name for metadata.")
-    parser.add_argument("--run-name", type=str, default="mappo_26item", help="Run identifier.")
-    parser.add_argument("--resume", type=str, default="", help="Checkpoint path to resume from.")
-    parser.add_argument("--wandb", action="store_true", help="Enable Weights & Biases logging.")
+    parser.add_argument("--no-popart", action="store_true", help="关闭 Critic PopArt 归一化。")
+    parser.add_argument("--lr-actor", type=float, default=3e-4, help="Actor 学习率。")
+    parser.add_argument("--lr-critic", type=float, default=5e-4, help="Critic 学习率。")
+    parser.add_argument("--eval-interval", type=int, default=32, help="定期评测间隔（回合数）。")
+    parser.add_argument("--eval-episodes", type=int, default=5, help="每次评测的固定种子数。")
+    parser.add_argument("--save-interval", type=int, default=64, help="latest.pt 保存间隔（回合数）。")
+    parser.add_argument("--algo-name", type=str, default="mappo", help="归档算法名称。")
+    parser.add_argument("--scenario-name", type=str, default="", help="覆写日志中的算例名称。")
+    parser.add_argument("--run-name", type=str, default="", help="运行标识名。")
+    parser.add_argument(
+        "--results-dir",
+        "--results_dir",
+        dest="results_dir",
+        type=str,
+        default=str(RESULTS_DIR),
+        help="结果输出根目录（测试请重定向至 results/_smoke_tmp）。",
+    )
+    parser.add_argument("--resume", type=str, default="", help="恢复训练的检查点路径。")
+    parser.add_argument("--no-csv", action="store_true", help="终评跳过写入 benchmark CSV。")
+    parser.add_argument("--wandb", action="store_true", help="启用 Weights & Biases 记录。")
     return parser.parse_args()
 
 
 def set_global_seeds(seed: int) -> None:
+    """设置 Python、NumPy 与 PyTorch 随机种子。"""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -62,16 +91,26 @@ def set_global_seeds(seed: int) -> None:
 
 
 def main() -> None:
+    """执行定型期 MAPPO 训练、三道护栏体检与终评唯一主表落盘。"""
     args = parse_args()
     set_global_seeds(args.seed)
 
-    env_cfg = EnvConfig(alpha_init=args.alpha_init)
+    scenario = load_scenario_json(args.scenario)
+    resolved_scenario_name = args.scenario_name or scenario.name
+    resolved_run_name = args.run_name or f"{args.algo_name}_{resolved_scenario_name}_s{args.seed}"
+    results_dir = Path(args.results_dir)
+
+    env_cfg = apply_scenario_cost_rates(
+        EnvConfig(alpha_init=args.alpha_init), scenario
+    )
     train_cfg = TrainConfig(
         actor_arch=args.actor_arch,
         critic_mode=args.critic_mode,
         use_popart=not args.no_popart,
         rollout_episodes=args.rollout_episodes,
         total_episodes=args.episodes,
+        ppo_epochs=args.ppo_epochs,
+        target_kl=args.target_kl,
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
         seed=args.seed,
@@ -79,15 +118,14 @@ def main() -> None:
         eval_episodes=args.eval_episodes,
         save_interval=args.save_interval,
         algo_name=args.algo_name,
-        scenario_name=args.scenario_name,
-        run_name=args.run_name,
+        scenario_name=resolved_scenario_name,
+        run_name=resolved_run_name,
         use_wandb=args.wandb,
     )
 
-    run_paths = create_run_dir(algo_name=train_cfg.algo_name)
+    run_paths = create_run_dir(algo_name=train_cfg.algo_name, results_dir=results_dir)
     start_time_iso = datetime.now().isoformat(timespec="seconds")
 
-    scenario = build_default_26_item_scenario()
     save_config_snapshot(
         run_paths=run_paths,
         algo_name=train_cfg.algo_name,
@@ -100,9 +138,16 @@ def main() -> None:
         extra={"resumed_from": args.resume} if args.resume else None,
     )
 
-    env = OMWEnv(scenario, env_cfg)
+    env = OMWAECEnv(
+        scenario=scenario, cfg=env_cfg, obs_mode="mode_b", sync_scenario_cfg=False
+    )
     policy = MAPPOPolicy(env_cfg, train_cfg)
     trainer = MAPPOTrainer(policy, train_cfg, env_cfg)
+
+    runtime_guard = RuntimeGuard(max_rollbacks=3, lr_decay=0.5)
+    degeneracy_monitor = DegeneracyMonitor(
+        progress_threshold=0.40, wait_ratio_threshold=0.85
+    )
 
     logger = BenchmarkLogger(
         run_name=train_cfg.run_name,
@@ -130,16 +175,29 @@ def main() -> None:
     best_trace_path = run_paths.logs_dir / "best_trace.json"
     eval_seeds = [train_cfg.eval_seed_start + i for i in range(train_cfg.eval_episodes)]
 
+    # 预先落盘初始健康 latest.pt，确保首次更新遇 NaN/Inf 亦有安全回滚点
+    trainer.save_checkpoint(
+        latest_ckpt,
+        episode=start_episode,
+        progress=min(1.0, float(start_episode) / float(max(1, train_cfg.total_episodes))),
+        best_eval_tpc=best_eval_tpc,
+        update_iter=update_iter,
+        algo_name=train_cfg.algo_name,
+        scenario_name=train_cfg.scenario_name,
+        run_timestamp=run_paths.run_timestamp,
+        seed=train_cfg.seed,
+    )
+
     print(
-        f"[Train] Starting MAPPO: run_dir={run_paths.run_dir}, device={policy.device}, "
+        f"[Train] Starting MAPPO: scenario={resolved_scenario_name} (N={scenario.n_items}), "
+        f"run_dir={run_paths.run_dir}, device={policy.device}, "
         f"episodes={start_episode}->{train_cfg.total_episodes}, "
-        f"rollout_ep={train_cfg.rollout_episodes}, critic={train_cfg.critic_mode}, "
-        f"popart={train_cfg.use_popart}"
+        f"rollout_ep={train_cfg.rollout_episodes}, ppo_epochs={train_cfg.ppo_epochs}, "
+        f"target_kl={train_cfg.target_kl}, popart={train_cfg.use_popart}"
     )
 
     t0 = time.perf_counter()
     ep = start_episode
-    last_eval_ep = -1
 
     while ep < train_cfg.total_episodes:
         batch_eps = min(train_cfg.rollout_episodes, train_cfg.total_episodes - ep)
@@ -150,13 +208,27 @@ def main() -> None:
             total_episodes=train_cfg.total_episodes,
             base_seed=train_cfg.seed,
         )
-        train_stats = trainer.update()
+        train_stats = trainer.update(runtime_guard=runtime_guard)
+        if train_stats["health_ok"] < 0.5:
+            runtime_guard.trigger_rollback(
+                reason=trainer.last_health_error,
+                latest_ckpt_path=latest_ckpt,
+                reload_fn=lambda p: trainer.load_checkpoint(p, restore_rng=False),
+                optimizers=trainer.get_optimizers(),
+            )
+            continue
+
         update_iter += 1
         ep += batch_eps
         progress = min(1.0, float(ep) / float(max(1, train_cfg.total_episodes)))
 
         elapsed = time.perf_counter() - t0
-        metrics = {**rollout_stats, **train_stats, "progress": progress, "elapsed_s": elapsed}
+        metrics = {
+            **rollout_stats,
+            **train_stats,
+            "progress": progress,
+            "elapsed_s": elapsed,
+        }
         logger.log_train(step=ep, metrics=metrics)
 
         print(
@@ -167,6 +239,7 @@ def main() -> None:
             f"PLoss={train_stats['policy_loss']:.4f} | "
             f"VLoss={train_stats['value_loss']:.4f} | "
             f"Ent={train_stats['entropy']:.3f} | "
+            f"KL={train_stats['approx_kl']:.4f} | "
             f"alpha={rollout_stats['alpha']:.3f}"
         )
 
@@ -175,7 +248,7 @@ def main() -> None:
         eval_makespan_val: object = ""
         eval_comp_val: object = ""
         if should_eval:
-            last_eval_ep = ep
+            # 训练期定期评测严禁写入正式 benchmark_raw.csv（write_csv=False），防污染主表
             eval_summary = evaluate_policy(
                 policy=policy,
                 scenario=scenario,
@@ -185,10 +258,17 @@ def main() -> None:
                 scenario_name=train_cfg.scenario_name,
                 checkpoint_path=str(best_ckpt),
                 logger=logger,
-                write_csv=True,
+                write_csv=False,
                 algo_name=train_cfg.algo_name,
                 eval_mode="train_eval",
                 run_dir=str(run_paths.run_dir),
+                results_dir=results_dir,
+            )
+            degeneracy_monitor.inspect(
+                progress=progress,
+                episode=ep,
+                eval_summary=eval_summary,
+                entropy=float(train_stats["entropy"]),
             )
             eval_tpc_val = eval_summary["mean_tpc"]
             eval_makespan_val = eval_summary["mean_makespan_h"]
@@ -205,7 +285,9 @@ def main() -> None:
                 eval_summary["completion_rate"] >= 1.0
                 and eval_summary["mean_tpc"] < best_eval_tpc
             )
-            if is_better or (best_eval_tpc == float("inf") and eval_summary["completion_rate"] > 0.0):
+            if is_better or (
+                best_eval_tpc == float("inf") and eval_summary["completion_rate"] > 0.0
+            ):
                 best_eval_tpc = eval_summary["mean_tpc"]
                 trainer.save_checkpoint(
                     best_ckpt,
@@ -273,24 +355,32 @@ def main() -> None:
                 seed=train_cfg.seed,
             )
 
-    if last_eval_ep != ep:
-        evaluate_policy(
-            policy=policy,
-            scenario=scenario,
-            env_cfg=env_cfg,
-            seeds=eval_seeds,
-            policy_name=f"mappo_final_ep{ep}",
-            scenario_name=train_cfg.scenario_name,
-            checkpoint_path=str(latest_ckpt),
-            logger=logger,
-            write_csv=True,
-            algo_name=train_cfg.algo_name,
-            eval_mode="train_eval_final",
-            run_dir=str(run_paths.run_dir),
-        )
+    # 训练结束仅对最优权重 best_tpc.pt（若不存在回退 latest.pt）执行 1 次正式终评落盘主表
+    final_ckpt = best_ckpt if best_ckpt.exists() else latest_ckpt
+    final_policy = MAPPOPolicy.from_checkpoint(
+        final_ckpt, env_cfg=env_cfg, train_cfg=train_cfg, device=policy.device
+    )
+    evaluate_policy(
+        policy=final_policy,
+        scenario=scenario,
+        env_cfg=env_cfg,
+        seeds=eval_seeds,
+        policy_name=f"{train_cfg.algo_name}_best_s{train_cfg.seed}",
+        scenario_name=train_cfg.scenario_name,
+        checkpoint_path=str(final_ckpt),
+        logger=logger,
+        write_csv=not args.no_csv,
+        algo_name=train_cfg.algo_name,
+        eval_mode="final_best_eval",
+        run_dir=str(run_paths.run_dir),
+        results_dir=results_dir,
+    )
 
     logger.close()
-    print(f"[Train] Finished in {time.perf_counter() - t0:.1f}s. Best eval TPC={best_eval_tpc:.2f}")
+    print(
+        f"[Train] Finished in {time.perf_counter() - t0:.1f}s. "
+        f"Best eval TPC={best_eval_tpc:.2f} | Rollbacks={runtime_guard.rollback_count}"
+    )
 
 
 if __name__ == "__main__":

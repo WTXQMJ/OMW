@@ -17,6 +17,7 @@ from config.env_config import EnvConfig
 from config.train_config import TrainConfig
 from env.omw_env import OMWEnv
 from models import build_actors, build_critic
+from utils.runtime_guard import RuntimeGuard
 
 
 def _resolve_device(device_str: str) -> torch.device:
@@ -51,6 +52,7 @@ class MAPPOPolicy(BasePolicy):
         obs: np.ndarray,
         mask: np.ndarray,
         deterministic: bool = False,
+        **kwargs: Any,
     ) -> int:
         actor = self.actors[agent_id]
         actor.eval()
@@ -128,7 +130,10 @@ class MAPPOPolicy(BasePolicy):
 
         resolved_train_cfg = train_cfg
         if resolved_train_cfg is None and "train_cfg" in payload:
-            cfg_dict = dict(payload["train_cfg"])
+            valid_fields = set(TrainConfig.__dataclass_fields__.keys())
+            cfg_dict = {
+                k: v for k, v in dict(payload["train_cfg"]).items() if k in valid_fields
+            }
             if "hidden_dims" in cfg_dict and isinstance(cfg_dict["hidden_dims"], list):
                 cfg_dict["hidden_dims"] = tuple(cfg_dict["hidden_dims"])
             resolved_train_cfg = TrainConfig(**cfg_dict)
@@ -171,16 +176,27 @@ class MAPPOTrainer:
             gamma=train_cfg.gamma,
             gae_lambda=train_cfg.gae_lambda,
         )
+        self.last_health_error: str = ""
+
+    def get_optimizers(self) -> list[torch.optim.Optimizer]:
+        """返回全部 Actor 与 Critic 优化器列表（供 RuntimeGuard 统一减半学习率）。"""
+        return [self.actor_optimizers[ag] for ag in AGENTS] + [self.critic_optimizer]
+
+    def get_named_modules(self) -> Dict[str, nn.Module]:
+        """返回全部带名神经网络模块字典（供 RuntimeGuard 精确定位病变参数）。"""
+        mods: Dict[str, nn.Module] = {ag: self.policy.actors[ag] for ag in AGENTS}
+        mods["critic"] = self.policy.critic
+        return mods
 
     def collect_rollout(
         self,
-        env: OMWEnv,
+        env: Any,
         num_episodes: int,
         start_episode: int,
         total_episodes: int,
         base_seed: int,
     ) -> Dict[str, float]:
-        """Collect num_episodes full trajectories into the multi-episode buffer."""
+        """采集 num_episodes 个完整回合轨迹入池，同时兼容 OMWAECEnv 与原生 OMWEnv。"""
         tpcs = []
         makespans = []
         completions = []
@@ -192,6 +208,8 @@ class MAPPOTrainer:
         last_soft_mask_on = False
 
         append_id = self.train_cfg.critic_mode == "shared_onehot"
+        is_aec = hasattr(env, "reset_async") and hasattr(env, "step_async")
+        base_env = getattr(env, "unwrapped", env)
 
         for ep_offset in range(num_episodes):
             ep_idx = start_episode + ep_offset
@@ -199,14 +217,21 @@ class MAPPOTrainer:
             ep_seed = base_seed + ep_idx
 
             self.buffer.reset_episode_state()
-            ag, obs, mask, info = env.reset(seed=ep_seed, progress=progress)
-            last_alpha = env.alpha
-            last_soft_mask_on = bool(env.soft_mask_on)
+            if is_aec:
+                ag, obs, mask, info = env.reset_async(seed=ep_seed, progress=progress)
+            else:
+                ag, obs, mask, info = env.reset(seed=ep_seed, progress=progress)
+            last_alpha = float(base_env.alpha)
+            last_soft_mask_on = bool(base_env.soft_mask_on)
             ep_return = 0.0
 
             while ag is not None:
                 assert obs is not None and mask is not None
-                state = env.get_global_state(append_agent_id=append_id)
+                state = (
+                    env.global_state(append_agent_id=append_id)
+                    if is_aec
+                    else env.get_global_state(append_agent_id=append_id)
+                )
                 act, logp, val = self.policy.act_with_value(
                     ag, obs, state, mask, deterministic=False
                 )
@@ -215,10 +240,13 @@ class MAPPOTrainer:
                     wait_counts[ag] += 1
                 self.buffer.record_action(ag, obs, state, mask, act, logp, val)
 
-                next_ag, transitions, info = env.step(ag, act)
-                for t_ag, (rew, _, _, terminated, truncated) in transitions.items():
+                next_ag, transitions, info = (
+                    env.step_async(ag, act) if is_aec else env.step(ag, act)
+                )
+                for t_ag, (rew, _, _, terminated, _truncated) in transitions.items():
                     ep_return += float(rew)
-                    self.buffer.close_transition(t_ag, rew, bool(terminated or truncated))
+                    # 仅 terminated 置 done=True；truncated 步数保险丝保留 Bootstrap
+                    self.buffer.close_transition(t_ag, rew, bool(terminated))
 
                 ag = next_ag
                 if ag is not None:
@@ -230,13 +258,12 @@ class MAPPOTrainer:
             if not terminated:
                 last_values = {}
                 for b_ag in AGENTS:
-                    s_end = env.obs_builder.build_global_state(
-                        env.engine, b_ag, 0
+                    s_end = base_env.obs_builder.build_global_state(
+                        base_env.engine,
+                        active_agent=b_ag,
+                        entity_id=0,
+                        append_agent_id=append_id,
                     )
-                    if append_id:
-                        onehot = np.zeros(3, dtype=np.float32)
-                        onehot[AGENTS.index(b_ag)] = 1.0
-                        s_end = np.concatenate([s_end, onehot], axis=0)
                     last_values[b_ag] = self.policy.get_value(s_end, b_ag)
 
             self.buffer.finish_episode(terminated=terminated, last_values=last_values)
@@ -262,17 +289,27 @@ class MAPPOTrainer:
             "aa_idle_ratio": float(wait_counts["AA"] / max(1, act_counts["AA"])),
         }
 
-    def update(self) -> Dict[str, float]:
-        """Run PPO epochs over collected multi-episode trajectories and clear buffer."""
+    def update(
+        self, runtime_guard: Optional[RuntimeGuard] = None
+    ) -> Dict[str, Any]:
+        """执行分轨 PPO 更新（含 target_kl 早停与 Runtime Guard 数值健康检查）并清空经验池。"""
+        guard = runtime_guard if runtime_guard is not None else RuntimeGuard()
+        named_mods = self.get_named_modules()
+
         total_policy_loss = 0.0
         total_value_loss = 0.0
         total_entropy = 0.0
         total_kl = 0.0
         n_updates = 0
+        kl_early_stops = 0
         agent_policy_loss: Dict[str, float] = {ag: 0.0 for ag in AGENTS}
         agent_updates: Dict[str, int] = {ag: 0 for ag in AGENTS}
+        health_ok = True
+        health_error = ""
 
         for ag in AGENTS:
+            if not health_ok:
+                break
             if self.buffer.size(ag) == 0:
                 continue
 
@@ -286,6 +323,8 @@ class MAPPOTrainer:
                 self.policy.critic.update_popart(all_rets, agent_id=ag)
 
             for _ in range(self.train_cfg.ppo_epochs):
+                epoch_kl_sum = 0.0
+                epoch_mb_cnt = 0
                 for (
                     obs_b,
                     state_b,
@@ -321,10 +360,11 @@ class MAPPOTrainer:
 
                     actor_opt.zero_grad()
                     actor_loss.backward()
-                    nn.utils.clip_grad_norm_(
-                        actor.parameters(), self.train_cfg.max_grad_norm
+                    actor_grad_norm = float(
+                        nn.utils.clip_grad_norm_(
+                            actor.parameters(), self.train_cfg.max_grad_norm
+                        ).item()
                     )
-                    actor_opt.step()
 
                     v_pred_norm = self.policy.critic(state_b, agent_id=ag).squeeze(-1)
                     target_norm = self.policy.critic.normalize_target(
@@ -339,23 +379,63 @@ class MAPPOTrainer:
 
                     self.critic_optimizer.zero_grad()
                     (self.train_cfg.value_loss_coef * value_loss).backward()
-                    nn.utils.clip_grad_norm_(
-                        self.policy.critic.parameters(), self.train_cfg.max_grad_norm
+                    critic_grad_norm = float(
+                        nn.utils.clip_grad_norm_(
+                            self.policy.critic.parameters(), self.train_cfg.max_grad_norm
+                        ).item()
                     )
-                    self.critic_optimizer.step()
 
                     with torch.no_grad():
-                        approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
+                        approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+
+                    # 步进前执行数值健康体检，防止 NaN/Inf 梯度污染网络权重
+                    ok, err_msg = guard.check_health(
+                        losses={
+                            "policy_loss": float(policy_loss.item()),
+                            "value_loss": float(value_loss.item()),
+                            "entropy": float(entropy.item()),
+                            "approx_kl": approx_kl,
+                        },
+                        grad_norms={
+                            f"{ag}_actor": actor_grad_norm,
+                            "critic": critic_grad_norm,
+                        },
+                        critic_outputs=[v_pred_norm],
+                        named_modules=named_mods,
+                    )
+                    if not ok:
+                        actor_opt.zero_grad()
+                        self.critic_optimizer.zero_grad()
+                        health_ok = False
+                        health_error = err_msg
+                        break
+
+                    actor_opt.step()
+                    self.critic_optimizer.step()
 
                     total_policy_loss += float(policy_loss.item())
                     total_value_loss += float(value_loss.item())
                     total_entropy += float(entropy.item())
-                    total_kl += float(approx_kl)
+                    total_kl += approx_kl
                     n_updates += 1
                     agent_policy_loss[ag] += float(policy_loss.item())
                     agent_updates[ag] += 1
+                    epoch_kl_sum += approx_kl
+                    epoch_mb_cnt += 1
+
+                if not health_ok:
+                    break
+                # 按 target_kl 执行早停，防止单次更新策略偏离过大
+                if (
+                    self.train_cfg.target_kl > 0.0
+                    and epoch_mb_cnt > 0
+                    and (epoch_kl_sum / epoch_mb_cnt) > self.train_cfg.target_kl
+                ):
+                    kl_early_stops += 1
+                    break
 
         self.buffer.clear()
+        self.last_health_error = health_error
         denom = max(1, n_updates)
         return {
             "policy_loss": total_policy_loss / denom,
@@ -366,6 +446,8 @@ class MAPPOTrainer:
             "aa_actor_loss": agent_policy_loss["AA"] / max(1, agent_updates["AA"]),
             "entropy": total_entropy / denom,
             "approx_kl": total_kl / denom,
+            "kl_early_stops": float(kl_early_stops),
+            "health_ok": 1.0 if health_ok else 0.0,
         }
 
     def save_checkpoint(

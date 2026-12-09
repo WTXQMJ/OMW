@@ -28,8 +28,9 @@ class TrainConfig:
     lr_actor: float = 3e-4
     lr_critic: float = 5e-4
     ppo_clip: float = 0.2
-    ppo_epochs: int = 10
+    ppo_epochs: int = 5
     num_mini_batches: int = 4
+    target_kl: float = 0.02
     entropy_coef: float = 0.01
     value_loss_coef: float = 0.5
     max_grad_norm: float = 0.5
