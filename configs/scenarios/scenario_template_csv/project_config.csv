@@ -1,0 +1,15 @@
+key,value,comment
+# 参数键名,参数值,必填/选填说明(选填留空继承base_26默认值)
+scenario_name,template_demo_6,必填: 算例唯一名称
+t_deadline,216.0,必填: 合同总工期(小时h) 派生 max_time=1.8*t_deadline
+num_beds,2,必填: 工厂物理生产台位数量 M (>=1)
+mold_inventory,1;1;2,必填: 各物理模具组库存套数(分号分隔或JSON列表 每项>=1)
+mold_group_map,0;0;1;2,选填: 各mold_type对应的物理模具组索引(留空默认1:1)
+num_trucks,4,选填: 运输车队总车辆数 V_total (留空默认10)
+truck_max_weight,30000.0,选填: 单车最大载重kg (留空默认30000.0)
+truck_max_vol,20.0,选填: 单车最大装载体积m3 (留空默认20.0)
+nominal_transit_time,0.0,选填: 标准单程在途时长h (留空默认0.0)
+initial_site_cap,2,选填: 初始工地堆场容量上限(件 留空默认4)
+site_cap_schedule,120.0:1,选填: 时变堆场缩容表 '时刻h:新容量;...' 或JSON列表
+ext_load_windows,,选填: 外部负荷不可用窗口 '起h-止h@台位ID;...' 或JSON列表
+packing_mode,knapsack,选填: knapsack(通用载重体积装箱) 或 discrete_rules(仅26块基准)

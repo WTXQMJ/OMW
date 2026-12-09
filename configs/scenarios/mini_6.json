@@ -1,0 +1,104 @@
+{
+  "name": "mini_6",
+  "items": [
+    {
+      "item_id": 0,
+      "spec_name": "Col-A",
+      "is_special": true,
+      "mold_type": 0,
+      "proc_time": 24.0,
+      "cure_time": 24.0,
+      "hoist_time": 0.75,
+      "volume": 5.5,
+      "weight": 13500.0,
+      "due_date": 140.0
+    },
+    {
+      "item_id": 1,
+      "spec_name": "Col-B",
+      "is_special": true,
+      "mold_type": 1,
+      "proc_time": 20.0,
+      "cure_time": 24.0,
+      "hoist_time": 0.75,
+      "volume": 4.8,
+      "weight": 11800.0,
+      "due_date": 148.0
+    },
+    {
+      "item_id": 2,
+      "spec_name": "Beam-A",
+      "is_special": false,
+      "mold_type": 2,
+      "proc_time": 16.0,
+      "cure_time": 24.0,
+      "hoist_time": 0.5,
+      "volume": 4.2,
+      "weight": 10200.0,
+      "due_date": 180.0
+    },
+    {
+      "item_id": 3,
+      "spec_name": "Beam-B",
+      "is_special": false,
+      "mold_type": 2,
+      "proc_time": 16.0,
+      "cure_time": 24.0,
+      "hoist_time": 0.5,
+      "volume": 4.2,
+      "weight": 10200.0,
+      "due_date": 186.0
+    },
+    {
+      "item_id": 4,
+      "spec_name": "Slab-A",
+      "is_special": false,
+      "mold_type": 3,
+      "proc_time": 12.0,
+      "cure_time": 24.0,
+      "hoist_time": 0.4,
+      "volume": 2.2,
+      "weight": 5400.0,
+      "due_date": 216.0
+    },
+    {
+      "item_id": 5,
+      "spec_name": "Slab-B",
+      "is_special": false,
+      "mold_type": 3,
+      "proc_time": 12.0,
+      "cure_time": 24.0,
+      "hoist_time": 0.4,
+      "volume": 2.2,
+      "weight": 5400.0,
+      "due_date": 216.0
+    }
+  ],
+  "edges": [
+    [0, 2],
+    [0, 3],
+    [1, 3],
+    [2, 4],
+    [3, 5]
+  ],
+  "mold_group_map": [0, 0, 1, 2],
+  "mold_group_totals": [1, 1, 2],
+  "m_beds": 2,
+  "v_total": 4,
+  "initial_site_cap": 2,
+  "site_cap_schedule": [
+    {
+      "timestamp": 120.0,
+      "new_cap": 1
+    }
+  ],
+  "ext_windows": [],
+  "t_deadline": 216.0,
+  "packing_mode": "knapsack",
+  "truck_max_weight": 30000.0,
+  "truck_max_volume": 20.0,
+  "total_prod_cost_ref": 120000.0,
+  "c_late_cap": 60000.0,
+  "c_site_max_ref": 2.0,
+  "c_inv_ref": 6.0
+}

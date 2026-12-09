@@ -1,11 +1,18 @@
-"""Pydantic scenario validation schemas and the 26-item engineering benchmark builder."""
+"""Pydantic 算例校验模型、JSON 存取与 26 块工程基准算例构造器。"""
 
-from typing import List, Literal, Optional, Tuple
-from pydantic import BaseModel, Field, model_validator
+from dataclasses import replace
+import json
+from pathlib import Path
+from typing import Dict, List, Literal, Optional, Tuple, Union
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from config.env_config import (
     CURE_TIME_DEFAULT,
     C_SITE_MAX_DEFAULT,
+    EnvConfig,
+    MAX_STEPS_MIN,
+    MAX_STEPS_PER_ITEM,
+    MAX_TIME_MULTIPLIER,
     M_BEDS,
     T_DEADLINE,
     T_HOIST_NORMAL,
@@ -13,6 +20,23 @@ from config.env_config import (
     V_TOTAL,
 )
 from utils.dag_utils import validate_dag
+
+
+VALID_COST_RATE_KEYS = frozenset(
+    {
+        "c_setup",
+        "c_trip",
+        "c_hold",
+        "c_site_occ",
+        "c_demurrage",
+        "c_crane_idle",
+        "c_late",
+        "c_late_cap",
+        "total_prod_cost_ref",
+        "fail_margin_ratio",
+        "t_transit",
+    }
+)
 
 
 class ItemSpec(BaseModel):
@@ -55,7 +79,9 @@ class SiteCapEventSpec(BaseModel):
 
 
 class ScenarioConfig(BaseModel):
-    """Complete, validated scenario definition for OMW environment initialization."""
+    """OMW 环境初始化所需的完整算例定义与校验模型。"""
+
+    model_config = ConfigDict(extra="ignore")
 
     name: str = "default_scenario"
     items: List[ItemSpec]
@@ -74,11 +100,29 @@ class ScenarioConfig(BaseModel):
     truck_max_weight: float = Field(default=30000.0, gt=0.0)
     truck_max_volume: float = Field(default=20.0, gt=0.0)
 
-    # Optional scale-adaptive overrides for multi-scale / variable-horizon generalization
+    # 可选规模自适应参考量与 7 项经济费率覆盖（缺省继承 EnvConfig 默认值）
     total_prod_cost_ref: Optional[float] = Field(default=None, gt=0.0)
     c_late_cap: Optional[float] = Field(default=None, ge=0.0)
     c_site_max_ref: Optional[float] = Field(default=None, gt=0.0)
     c_inv_ref: Optional[float] = Field(default=None, gt=0.0)
+    cost_rates: Optional[Dict[str, float]] = Field(default=None)
+
+    @property
+    def n_items(self) -> int:
+        """返回算例构件总数 N。"""
+        return len(self.items)
+
+    def derived_max_time(self, multiplier: float = MAX_TIME_MULTIPLIER) -> float:
+        """动态派生最大仿真时钟上限（默认 1.8 * t_deadline）。"""
+        return float(self.t_deadline * multiplier)
+
+    def derived_max_steps(
+        self,
+        min_steps: int = MAX_STEPS_MIN,
+        steps_per_item: int = MAX_STEPS_PER_ITEM,
+    ) -> int:
+        """动态派生最大有效决策步数上限（默认 max(2000, 10 * N)）。"""
+        return max(int(min_steps), int(steps_per_item) * len(self.items))
 
     @model_validator(mode="after")
     def _validate_scenario(self) -> "ScenarioConfig":
@@ -131,7 +175,62 @@ class ScenarioConfig(BaseModel):
                         f"{intervals[i - 1]} and {intervals[i]}"
                     )
 
+        if self.cost_rates is not None:
+            for rate_key, rate_val in self.cost_rates.items():
+                if rate_key not in VALID_COST_RATE_KEYS:
+                    raise ValueError(
+                        f"Unknown cost_rates key '{rate_key}'; valid keys: {sorted(VALID_COST_RATE_KEYS)}"
+                    )
+                if float(rate_val) < 0.0:
+                    raise ValueError(
+                        f"cost_rates['{rate_key}'] must be non-negative, got {rate_val}"
+                    )
+
         return self
+
+
+def load_scenario_json(path: Union[str, Path]) -> ScenarioConfig:
+    """从 UTF-8 JSON 文件加载并校验 ScenarioConfig。"""
+    src = Path(path)
+    with src.open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+    return ScenarioConfig.model_validate(raw)
+
+
+def save_scenario_json(scenario: ScenarioConfig, path: Union[str, Path]) -> Path:
+    """将校验通过的 ScenarioConfig 保存为 UTF-8 JSON 文件。"""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with dst.open("w", encoding="utf-8") as f:
+        json.dump(scenario.model_dump(exclude_none=True), f, indent=2, ensure_ascii=False)
+    return dst
+
+
+def apply_scenario_cost_rates(
+    env_cfg: EnvConfig, scenario: ScenarioConfig
+) -> EnvConfig:
+    """将算例物理规模、工期及可选费率无侵入注入新 EnvConfig 实例。"""
+    updates: Dict[str, object] = {
+        "m_beds": scenario.m_beds,
+        "v_total": scenario.v_total,
+        "c_site_max": scenario.initial_site_cap,
+        "t_deadline": scenario.t_deadline,
+    }
+    if scenario.total_prod_cost_ref is not None:
+        updates["total_prod_cost_ref"] = scenario.total_prod_cost_ref
+    if scenario.c_late_cap is not None:
+        updates["c_late_cap"] = scenario.c_late_cap
+    if scenario.c_site_max_ref is not None:
+        updates["c_site_max_ref"] = scenario.c_site_max_ref
+    if scenario.c_inv_ref is not None:
+        updates["c_inv_ref"] = scenario.c_inv_ref
+
+    if scenario.cost_rates:
+        for k, v in scenario.cost_rates.items():
+            if k in VALID_COST_RATE_KEYS and hasattr(env_cfg, k):
+                updates[k] = float(v)
+
+    return replace(env_cfg, **updates)
 
 
 def build_default_26_item_scenario() -> ScenarioConfig:
