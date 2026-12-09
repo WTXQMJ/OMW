@@ -1,21 +1,48 @@
-"""Unified policy evaluation runner locked to physical costs (alpha=0, hard mask)."""
+"""统一策略评测入口：支持动态 JSON 算例、36 组规则预筛、双元启发式定标与 Post-Eval Gate 账本门禁。"""
 
 import argparse
 from dataclasses import replace
+from datetime import datetime
 import json
 from pathlib import Path
 import time
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 import numpy as np
 
+from agents.alns_solver import ALNSSolver
+from agents.base_metaheuristic import (
+    load_genome,
+    save_convergence_csv,
+    save_genome,
+)
 from agents.base_policy import BasePolicy, RandomMaskedPolicy
 from agents.heuristic_agent import HeuristicAgent
-from config.env_config import EnvConfig
-from config.scenario_schema import ScenarioConfig, build_default_26_item_scenario
-from env.omw_env import OMWEnv
+from agents.memetic_ga import MemeticGASolver
+from agents.meta_decoder import MetaHeuristicPolicy
+from agents.rule_baselines import (
+    build_naive_fifo_policy,
+    load_best_rule_policy,
+    screen_rule_combinations,
+)
+from config.env_config import (
+    EnvConfig,
+    PROJECT_ROOT,
+    RESULTS_DIR,
+    create_run_dir,
+    save_config_snapshot,
+)
+from config.scenario_schema import (
+    ScenarioConfig,
+    apply_scenario_cost_rates,
+    load_scenario_json,
+)
+from env_wrappers.omw_aec_env import OMWAECEnv
 from utils.logger import BenchmarkLogger
 
+
+DEFAULT_SCENARIO_PATH: Path = PROJECT_ROOT / "configs" / "scenarios" / "base_26.json"
+DEFAULT_BEST_RULE_CONFIG: Path = PROJECT_ROOT / "configs" / "best_rule_config.json"
 
 COST_KEYS = (
     "setup",
@@ -28,13 +55,47 @@ COST_KEYS = (
 )
 
 
+def assert_post_eval_gate(env: OMWAECEnv, info: Dict[str, Any]) -> None:
+    """Post-Eval Gate 账本公平门禁：阻断含引导/软掩码/负费/账本不守恒的脏数据落盘。"""
+    assert abs(float(env.alpha)) < 1e-12, (
+        f"[Post-Eval Gate] Eval 必须锁定 alpha == 0，实际 alpha={env.alpha}"
+    )
+    assert env.soft_mask_on is False, (
+        f"[Post-Eval Gate] Eval 必须锁定 soft_mask_on == False，实际={env.soft_mask_on}"
+    )
+
+    bd = info["cost_breakdown"]
+    total_cost = float(info["total_cost"])
+    trunc_pen = float(info["trunc_fail_penalty"])
+    assert np.isfinite(total_cost) and total_cost >= -1e-9, (
+        f"[Post-Eval Gate] 非法 total_cost={total_cost}"
+    )
+    assert np.isfinite(trunc_pen) and trunc_pen >= -1e-9, (
+        f"[Post-Eval Gate] 非法 trunc_fail_penalty={trunc_pen}"
+    )
+
+    item_sum = 0.0
+    for k in COST_KEYS:
+        val = float(bd[k])
+        assert np.isfinite(val) and val >= -1e-9, (
+            f"[Post-Eval Gate] 分项费用 cost_{k} 出现负值或 NaN/Inf: {val}"
+        )
+        item_sum += val
+
+    ledger_err = abs((item_sum + trunc_pen) - total_cost)
+    assert ledger_err < 1e-3, (
+        f"[Post-Eval Gate] 7 项分项费用与总账不守恒: "
+        f"sum(7项)+fail={item_sum + trunc_pen:.6f} vs TPC={total_cost:.6f} (err={ledger_err:.6f})"
+    )
+
+
 def evaluate_policy(
     policy: BasePolicy,
     scenario: ScenarioConfig,
     env_cfg: EnvConfig,
     seeds: Iterable[int],
     policy_name: str,
-    scenario_name: str = "26_item",
+    scenario_name: Optional[str] = None,
     checkpoint_path: str = "",
     logger: Optional[BenchmarkLogger] = None,
     write_csv: bool = True,
@@ -42,15 +103,25 @@ def evaluate_policy(
     eval_mode: str = "deterministic",
     run_dir: str = "",
     results_dir: Optional[Path] = None,
+    obs_mode: str = "mode_b",
 ) -> Dict[str, Any]:
-    """Evaluate a policy with alpha=0.0 and soft_mask=False over fixed seeds."""
-    eval_cfg = replace(
-        env_cfg,
-        alpha_init=0.0,
-        enable_mask_annealing=False,
-        soft_mask_anneal_end=0.0,
+    """在物理确定性口径（alpha=0, soft_mask=False）下评测任意 BasePolicy 并执行 Post-Eval Gate。"""
+    resolved_scenario_name = scenario_name or scenario.name
+    eval_cfg = apply_scenario_cost_rates(
+        replace(
+            env_cfg,
+            alpha_init=0.0,
+            enable_mask_annealing=False,
+            soft_mask_anneal_end=0.0,
+        ),
+        scenario,
     )
-    env = OMWEnv(scenario, eval_cfg)
+    env = OMWAECEnv(
+        scenario=scenario,
+        cfg=eval_cfg,
+        obs_mode=obs_mode,
+        sync_scenario_cfg=False,
+    )
 
     tpcs: List[float] = []
     makespans: List[float] = []
@@ -71,8 +142,9 @@ def evaluate_policy(
     seed_list = list(seeds)
     for seed in seed_list:
         t_ep_start = time.perf_counter()
+        policy.bind_env(env)
         policy.reset_episode()
-        ag, obs, mask, info = env.reset(seed=int(seed), progress=1.0)
+        ag, obs, mask, info = env.reset_async(seed=int(seed), progress=1.0)
         ep_wait_count = 0
         ep_steps = 0
         ag_steps = {"PA": 0, "TA": 0, "AA": 0}
@@ -86,18 +158,21 @@ def evaluate_policy(
             if act == 0:
                 ep_wait_count += 1
                 ag_waits[ag] += 1
-            ag, transitions, info = env.step(ag, act)
+            ag, _, info = env.step_async(ag, act)
             if ag is not None:
                 obs = info["next_obs"]
                 mask = info["next_mask"]
 
+        assert_post_eval_gate(env, info)
         inference_times.append(time.perf_counter() - t_ep_start)
         tpcs.append(float(info["total_cost"]))
         t_now = float(info["t_now"])
         makespans.append(t_now)
         is_completed = bool(info["terminated"]) and not bool(info["is_max_time_fail"])
         completed_flags.append(1.0 if is_completed else 0.0)
-        on_time_flags.append(1.0 if (is_completed and t_now <= scenario.t_deadline) else 0.0)
+        on_time_flags.append(
+            1.0 if (is_completed and t_now <= scenario.t_deadline) else 0.0
+        )
         valid_steps_list.append(int(info["valid_steps"]))
         wait_ratios.append(ep_wait_count / max(1, ep_steps))
         pa_wait_ratios.append(ag_waits["PA"] / max(1, ag_steps["PA"]))
@@ -123,7 +198,7 @@ def evaluate_policy(
     summary: Dict[str, Any] = {
         "algo_name": resolved_algo,
         "policy_name": policy_name,
-        "scenario_name": scenario_name,
+        "scenario_name": resolved_scenario_name,
         "episodes": len(seed_list),
         "mean_tpc": float(np.mean(tpcs)),
         "std_tpc": float(np.std(tpcs)),
@@ -151,7 +226,7 @@ def evaluate_policy(
     }
 
     print(
-        f"[Eval] {policy_name} ({scenario_name}, n={len(seed_list)}): "
+        f"[Eval] {policy_name} ({resolved_scenario_name}, n={len(seed_list)}): "
         f"TPC={summary['mean_tpc']:.2f} +/- {summary['std_tpc']:.2f} | "
         f"Comp={summary['completion_rate'] * 100:.1f}% | "
         f"Makespan={summary['mean_makespan_h']:.2f}h | "
@@ -159,7 +234,12 @@ def evaluate_policy(
     )
 
     if write_csv:
-        active_logger = logger if logger is not None else BenchmarkLogger(run_name="eval")
+        target_res_dir = Path(results_dir) if results_dir is not None else RESULTS_DIR
+        active_logger = (
+            logger
+            if logger is not None
+            else BenchmarkLogger(run_name="eval", log_dir=target_res_dir / "logs")
+        )
         raw_row: Dict[str, Any] = {
             "algo_name": resolved_algo,
             "cost_setup": summary["cost_setup"],
@@ -181,13 +261,13 @@ def evaluate_policy(
             "pa_wait_ratio": summary["pa_wait_ratio"],
             "ta_hold_ratio": summary["ta_hold_ratio"],
             "aa_idle_ratio": summary["aa_idle_ratio"],
-            "scenario_name": scenario_name,
+            "scenario_name": resolved_scenario_name,
             "seed": seed_label,
             "eval_mode": eval_mode,
             "run_dir": str(run_dir),
         }
         raw_path, summary_path = active_logger.log_benchmark_dual(
-            raw_row, results_dir=results_dir
+            raw_row, results_dir=target_res_dir
         )
         print(f"[Eval] Appended raw -> {raw_path} | Updated summary -> {summary_path}")
 
@@ -201,26 +281,37 @@ def export_deterministic_trace(
     seed: int,
     out_path: Path,
     metadata: Optional[Dict[str, Any]] = None,
+    obs_mode: str = "mode_b",
 ) -> Path:
-    """Run one deterministic episode with enable_trace=True and export trace JSON."""
-    trace_cfg = replace(
-        env_cfg,
-        alpha_init=0.0,
-        enable_mask_annealing=False,
-        soft_mask_anneal_end=0.0,
-        enable_trace=True,
+    """在 enable_trace=True 下执行 1 局确定性推理并导出标准 best_trace.json。"""
+    trace_cfg = apply_scenario_cost_rates(
+        replace(
+            env_cfg,
+            alpha_init=0.0,
+            enable_mask_annealing=False,
+            soft_mask_anneal_end=0.0,
+            enable_trace=True,
+        ),
+        scenario,
     )
-    env = OMWEnv(scenario, trace_cfg)
+    env = OMWAECEnv(
+        scenario=scenario,
+        cfg=trace_cfg,
+        obs_mode=obs_mode,
+        sync_scenario_cfg=False,
+    )
+    policy.bind_env(env)
     policy.reset_episode()
-    ag, obs, mask, info = env.reset(seed=int(seed), progress=1.0)
+    ag, obs, mask, info = env.reset_async(seed=int(seed), progress=1.0)
     while ag is not None:
         assert obs is not None and mask is not None
         act = policy.select_action(ag, obs, mask, deterministic=True)
-        ag, _, info = env.step(ag, act)
+        ag, _, info = env.step_async(ag, act)
         if ag is not None:
             obs = info["next_obs"]
             mask = info["next_mask"]
 
+    assert_post_eval_gate(env, info)
     payload: Dict[str, Any] = {
         "seed": int(seed),
         "tpc": float(info["total_cost"]),
@@ -245,11 +336,313 @@ def export_deterministic_trace(
     return target
 
 
-def _build_policy_from_args(args: argparse.Namespace, env_cfg: EnvConfig) -> BasePolicy:
+def _run_metaheuristic_multi_seed(
+    algo: str,
+    scenario: ScenarioConfig,
+    env_cfg: EnvConfig,
+    seeds: Sequence[int],
+    results_dir: Path,
+    max_iters: int,
+    time_limit_s: float,
+    n_workers: int,
+    pop_size: int,
+    write_csv: bool,
+) -> Dict[str, Any]:
+    """按多种子运行 Memetic GA 或 ALNS，归档最优解向量/收敛曲线/Trace 并逐种子写入主表。"""
+    run_paths = create_run_dir(algo_name=algo, results_dir=results_dir)
+    save_config_snapshot(
+        run_paths=run_paths,
+        algo_name=algo,
+        scenario_name=scenario.name,
+        seed=int(seeds[0]) if seeds else 0,
+        start_time=datetime.now().isoformat(timespec="seconds"),
+        train_cfg={
+            "max_iters": max_iters,
+            "time_limit_s": time_limit_s,
+            "n_workers": n_workers,
+            "pop_size": pop_size,
+            "seeds": list(seeds),
+        },
+        env_cfg=env_cfg,
+        scenario=scenario,
+    )
+
+    best_overall = None
+    best_seed = int(seeds[0]) if seeds else 0
+    tpcs: List[float] = []
+    comps: List[float] = []
+    search_times: List[float] = []
+
+    for s in seeds:
+        if algo == "memetic_ga":
+            solver = MemeticGASolver(
+                pop_size=pop_size,
+                max_iters=max_iters,
+                time_limit_s=time_limit_s,
+                n_workers=n_workers,
+                eval_seed=int(s),
+            )
+        elif algo == "alns":
+            solver = ALNSSolver(
+                max_iters=max_iters,
+                time_limit_s=time_limit_s,
+                n_workers=n_workers,
+                eval_seed=int(s),
+            )
+        else:
+            raise ValueError(f"Unsupported metaheuristic: {algo}")
+
+        res = solver.solve(scenario=scenario, env_cfg=env_cfg, seed=int(s))
+        tpcs.append(res.best_tpc)
+        comps.append(res.completion_rate)
+        search_times.append(res.search_time_s)
+        print(
+            f"[MetaEval] {algo} seed={s} ({scenario.name}): "
+            f"TPC={res.best_tpc:.2f} | Comp={res.completion_rate*100:.1f}% | "
+            f"Makespan={res.makespan_h:.2f}h | Search={res.search_time_s:.2f}s"
+        )
+
+        # 通过统一 evaluate_policy 执行 Post-Eval Gate 并将该种子 1 行写入 benchmark_raw.csv
+        evaluate_policy(
+            policy=res.best_policy,
+            scenario=scenario,
+            env_cfg=env_cfg,
+            seeds=[int(s)],
+            policy_name=f"{algo}_s{s}",
+            scenario_name=scenario.name,
+            write_csv=write_csv,
+            algo_name=algo,
+            eval_mode="deterministic",
+            run_dir=str(run_paths.run_dir),
+            results_dir=results_dir,
+        )
+
+        if best_overall is None or (
+            res.completion_rate > best_overall.completion_rate
+            or (
+                res.completion_rate == best_overall.completion_rate
+                and res.best_tpc < best_overall.best_tpc
+            )
+        ):
+            best_overall = res
+            best_seed = int(s)
+
+    assert best_overall is not None
+    genome_path = save_genome(
+        best_overall.best_genome, run_paths.checkpoints_dir / "best_genome.npy"
+    )
+    curve_path = save_convergence_csv(
+        best_overall.convergence_history, run_paths.logs_dir / "convergence_curve.csv"
+    )
+    trace_path = export_deterministic_trace(
+        policy=best_overall.best_policy,
+        scenario=scenario,
+        env_cfg=env_cfg,
+        seed=best_seed,
+        out_path=run_paths.logs_dir / "best_trace.json",
+        metadata={
+            "algo_name": algo,
+            "scenario_name": scenario.name,
+            "best_seed": best_seed,
+            "best_tpc": best_overall.best_tpc,
+            "search_time_s": best_overall.search_time_s,
+            "genome_path": str(genome_path),
+        },
+    )
+    print(
+        f"[MetaEval] {algo} 最优产物已归档 -> genome={genome_path} | "
+        f"curve={curve_path} | trace={trace_path}"
+    )
+
+    return {
+        "algo": algo,
+        "run_dir": run_paths.run_dir,
+        "tpc_mean": float(np.mean(tpcs)),
+        "tpc_std": float(np.std(tpcs)),
+        "completion_rate": float(np.mean(comps)),
+        "mean_search_time_s": float(np.mean(search_times)),
+        "best_tpc": float(best_overall.best_tpc),
+    }
+
+
+def _run_phase1a_suite(
+    scenario: ScenarioConfig,
+    env_cfg: EnvConfig,
+    seeds: Sequence[int],
+    results_dir: Path,
+    best_rule_config: Path,
+    max_iters_ga: int,
+    max_iters_alns: int,
+    time_limit_s: float,
+    n_workers: int,
+    pop_size: int,
+    write_csv: bool,
+    auto_plot: bool,
+) -> None:
+    """执行 Phase 1A 四级标尺定标：Random+Mask / 36组规则预筛(Best-Rule+Naive-FIFO) / Memetic GA / ALNS。"""
+    # 1. Random+Mask (多种子)
+    rand_tpcs: List[float] = []
+    for s in seeds:
+        r_sum = evaluate_policy(
+            policy=RandomMaskedPolicy(seed=int(s)),
+            scenario=scenario,
+            env_cfg=env_cfg,
+            seeds=[int(s)],
+            policy_name=f"random_s{s}",
+            scenario_name=scenario.name,
+            write_csv=write_csv,
+            algo_name="random_mask",
+            eval_mode="deterministic",
+            results_dir=results_dir,
+        )
+        rand_tpcs.append(r_sum["mean_tpc"])
+    rand_tpc_mean = float(np.mean(rand_tpcs))
+
+    # 2. 36 组规则网格预筛 -> 锁定 Best-Rule（同时评测 Naive-FIFO 对照）
+    grid_csv = results_dir / "rule_grid_screening.csv"
+    best_rule_pol, grid_records = screen_rule_combinations(
+        scenario=scenario,
+        env_cfg=env_cfg,
+        eval_seed=int(seeds[0]),
+        out_csv=grid_csv,
+        best_config_path=best_rule_config,
+    )
+    print(
+        f"[RuleGrid] 36 组规则预筛完成 -> {grid_csv} | "
+        f"Top-1 Best-Rule: {best_rule_pol.rule_name} (TPC={grid_records[0]['tpc']:.2f})"
+    )
+
+    best_rule_paths = create_run_dir(algo_name="best_rule", results_dir=results_dir)
+    best_rule_sum = evaluate_policy(
+        policy=best_rule_pol,
+        scenario=scenario,
+        env_cfg=env_cfg,
+        seeds=[int(seeds[0])],
+        policy_name=best_rule_pol.rule_name,
+        scenario_name=scenario.name,
+        write_csv=write_csv,
+        algo_name="best_rule",
+        eval_mode="deterministic",
+        run_dir=str(best_rule_paths.run_dir),
+        results_dir=results_dir,
+    )
+    export_deterministic_trace(
+        policy=best_rule_pol,
+        scenario=scenario,
+        env_cfg=env_cfg,
+        seed=int(seeds[0]),
+        out_path=best_rule_paths.logs_dir / "best_trace.json",
+        metadata={"algo_name": "best_rule", "rule_name": best_rule_pol.rule_name},
+    )
+
+    evaluate_policy(
+        policy=build_naive_fifo_policy(k_window=env_cfg.k_window),
+        scenario=scenario,
+        env_cfg=env_cfg,
+        seeds=[int(seeds[0])],
+        policy_name="naive_fifo",
+        scenario_name=scenario.name,
+        write_csv=write_csv,
+        algo_name="naive_fifo",
+        eval_mode="deterministic",
+        results_dir=results_dir,
+    )
+
+    # 3. Memetic GA & ALNS (多种子)
+    ga_info = _run_metaheuristic_multi_seed(
+        algo="memetic_ga",
+        scenario=scenario,
+        env_cfg=env_cfg,
+        seeds=seeds,
+        results_dir=results_dir,
+        max_iters=max_iters_ga,
+        time_limit_s=time_limit_s,
+        n_workers=n_workers,
+        pop_size=pop_size,
+        write_csv=write_csv,
+    )
+    alns_info = _run_metaheuristic_multi_seed(
+        algo="alns",
+        scenario=scenario,
+        env_cfg=env_cfg,
+        seeds=seeds,
+        results_dir=results_dir,
+        max_iters=max_iters_alns,
+        time_limit_s=time_limit_s,
+        n_workers=n_workers,
+        pop_size=pop_size,
+        write_csv=write_csv,
+    )
+
+    # 4. Checkpoint 03 四级标尺硬门禁断言
+    br_tpc = best_rule_sum["mean_tpc"]
+    assert best_rule_sum["completion_rate"] == 1.0, "Best-Rule 未 100% 完工"
+    assert ga_info["completion_rate"] == 1.0, "Memetic GA 未 100% 完工"
+    assert alns_info["completion_rate"] == 1.0, "ALNS 未 100% 完工"
+    assert br_tpc < rand_tpc_mean, (
+        f"Best-Rule ({br_tpc:.2f}) 必须严格优于 Random+Mask ({rand_tpc_mean:.2f})"
+    )
+    assert min(ga_info["tpc_mean"], alns_info["tpc_mean"]) <= br_tpc + 1e-6, (
+        f"元启发式均值未达到不劣于 Best-Rule 门禁: "
+        f"GA={ga_info['tpc_mean']:.2f}, ALNS={alns_info['tpc_mean']:.2f}, Best-Rule={br_tpc:.2f}"
+    )
+
+    print(
+        f"[Phase1A Gate PASSED] ({scenario.name})\n"
+        f"  Random+Mask : {rand_tpc_mean:.2f}\n"
+        f"  Best-Rule   : {br_tpc:.2f} ({best_rule_pol.rule_name})\n"
+        f"  Memetic GA  : {ga_info['tpc_mean']:.2f} +/- {ga_info['tpc_std']:.2f} "
+        f"(best={ga_info['best_tpc']:.2f}, avg_search={ga_info['mean_search_time_s']:.1f}s)\n"
+        f"  ALNS        : {alns_info['tpc_mean']:.2f} +/- {alns_info['tpc_std']:.2f} "
+        f"(best={alns_info['best_tpc']:.2f}, avg_search={alns_info['mean_search_time_s']:.1f}s)"
+    )
+
+    # 5. 自动触发出版级绘图并校验 4 张核心图非空落盘
+    if auto_plot and write_csv:
+        from utils.plotter import plot_benchmark_comparison, plot_run_figures
+
+        for r_dir in (best_rule_paths.run_dir, ga_info["run_dir"], alns_info["run_dir"]):
+            plot_run_figures(r_dir)
+        comp_out = results_dir / "comparison_figures"
+        plot_benchmark_comparison(
+            results_dir=results_dir,
+            out_dir=comp_out,
+            t_deadline=scenario.t_deadline,
+        )
+        for req_png in ("cost_breakdown_stacked.png", "multi_seed_boxplot.png"):
+            p = comp_out / req_png
+            assert p.exists() and p.stat().st_size > 0, f"缺少对比图: {p}"
+        for req_trace_png in ("pta_synchronized_gantt.png", "physical_state_trajectory.png"):
+            p = ga_info["run_dir"] / "figures" / req_trace_png
+            assert p.exists() and p.stat().st_size > 0, f"缺少机理图: {p}"
+        print(f"[Phase1A Plot PASSED] 全部核心出版级图表已非空生成 -> {comp_out}")
+
+
+def _build_policy_from_args(
+    args: argparse.Namespace,
+    scenario: ScenarioConfig,
+    env_cfg: EnvConfig,
+    best_rule_cfg_path: Path,
+) -> BasePolicy:
+    """根据 CLI 参数构造单个待评测 BasePolicy 实例。"""
     if args.policy == "heuristic":
         return HeuristicAgent(k_window=env_cfg.k_window)
+    if args.policy == "naive_fifo":
+        return build_naive_fifo_policy(k_window=env_cfg.k_window)
+    if args.policy == "best_rule":
+        if best_rule_cfg_path.exists():
+            return load_best_rule_policy(best_rule_cfg_path, k_window=env_cfg.k_window)
+        pol, _ = screen_rule_combinations(scenario=scenario, env_cfg=env_cfg)
+        return pol
     if args.policy == "random":
         return RandomMaskedPolicy(seed=args.seed_start)
+    if args.policy == "genome":
+        if not args.genome:
+            raise ValueError("--genome <path.npy> is required when --policy genome")
+        g = load_genome(args.genome)
+        return MetaHeuristicPolicy(
+            genome=g, n_items=scenario.n_items, k_window=env_cfg.k_window
+        )
     if args.policy == "mappo":
         if not args.checkpoint:
             raise ValueError("--checkpoint is required when --policy mappo")
@@ -257,47 +650,185 @@ def _build_policy_from_args(args: argparse.Namespace, env_cfg: EnvConfig) -> Bas
         from config.train_config import TrainConfig
 
         train_cfg = TrainConfig()
-        policy = MAPPOPolicy.from_checkpoint(args.checkpoint, env_cfg=env_cfg, train_cfg=train_cfg)
-        return policy
+        return MAPPOPolicy.from_checkpoint(
+            args.checkpoint, env_cfg=env_cfg, train_cfg=train_cfg
+        )
     raise ValueError(f"Unsupported policy: {args.policy}")
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Evaluate OMW policies under physical TPC.")
+    """统一命令行评测入口。"""
+    parser = argparse.ArgumentParser(
+        description="OMW 统一物理账本评测、36 组规则预筛与 Phase 1A 四级标尺定标入口"
+    )
+    parser.add_argument(
+        "--scenario",
+        type=str,
+        default=str(DEFAULT_SCENARIO_PATH),
+        help="外部算例 JSON 文件路径（默认 configs/scenarios/base_26.json）。",
+    )
     parser.add_argument(
         "--policy",
         type=str,
-        required=True,
-        choices=["heuristic", "random", "mappo"],
-        help="Policy family to evaluate.",
+        default="",
+        choices=[
+            "",
+            "heuristic",
+            "best_rule",
+            "naive_fifo",
+            "random",
+            "memetic_ga",
+            "alns",
+            "genome",
+            "mappo",
+        ],
+        help="单策略评测类型。",
     )
-    parser.add_argument("--episodes", type=int, default=10, help="Number of evaluation seeds.")
-    parser.add_argument("--seed-start", type=int, default=10000, help="Starting evaluation seed.")
-    parser.add_argument("--checkpoint", type=str, default="", help="Checkpoint path for RL policies.")
-    parser.add_argument("--scenario-name", type=str, default="26_item", help="Scenario label in CSV.")
-    parser.add_argument("--algo-name", type=str, default="", help="Algorithm name in benchmark CSV (defaults to --policy).")
-    parser.add_argument("--eval-mode", type=str, default="deterministic", help="Evaluation mode label.")
-    parser.add_argument("--run-dir", type=str, default="", help="Associated run directory path.")
-    parser.add_argument("--no-csv", action="store_true", help="Skip appending to benchmark CSVs.")
+    parser.add_argument(
+        "--screen-rules",
+        "--screen_rules",
+        dest="screen_rules",
+        action="store_true",
+        help="执行 PA(4)×TA(3)×AA(3)=36 组固定规则网格预筛并锁定 Best-Rule。",
+    )
+    parser.add_argument(
+        "--benchmark-suite",
+        "--benchmark_suite",
+        dest="benchmark_suite",
+        type=str,
+        default="",
+        choices=["", "phase1a"],
+        help="一键运行指定阶段的完整基准套件（如 phase1a 四级标尺）。",
+    )
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        nargs="+",
+        default=None,
+        help="显式指定多种子列表（如 --seeds 0 1 2 3 4）。",
+    )
+    parser.add_argument("--episodes", type=int, default=5, help="未传 --seeds 时的评测局数。")
+    parser.add_argument("--seed-start", type=int, default=10000, help="起始评测种子。")
+    parser.add_argument("--checkpoint", type=str, default="", help="RL 模型权重路径。")
+    parser.add_argument("--genome", type=str, default="", help="静态解向量 best_genome.npy 路径。")
+    parser.add_argument(
+        "--best-rule-config",
+        type=str,
+        default="",
+        help="Best-Rule 配置文件路径（默认正式运行写 configs/best_rule_config.json）。",
+    )
+    parser.add_argument("--scenario-name", type=str, default="", help="覆写 CSV 中的算例名。")
+    parser.add_argument("--algo-name", type=str, default="", help="覆写 CSV 中的算法名。")
+    parser.add_argument("--eval-mode", type=str, default="deterministic", help="评测模式标签。")
+    parser.add_argument("--run-dir", type=str, default="", help="关联批次目录路径。")
+    parser.add_argument(
+        "--results-dir",
+        "--results_dir",
+        dest="results_dir",
+        type=str,
+        default=str(RESULTS_DIR),
+        help="结果输出根目录（测试请重定向至 results/_smoke_tmp）。",
+    )
+    parser.add_argument("--max-iters", type=int, default=80, help="Memetic GA 最大代数。")
+    parser.add_argument("--alns-iters", type=int, default=200, help="ALNS 最大迭代轮数。")
+    parser.add_argument("--time-limit-s", type=float, default=180.0, help="单种子搜索时间上限（秒）。")
+    parser.add_argument("--pop-size", type=int, default=36, help="Memetic GA 种群规模。")
+    parser.add_argument("--n-workers", type=int, default=1, help="元启发式并行评估进程数。")
+    parser.add_argument("--no-csv", action="store_true", help="跳过写入 benchmark CSV。")
+    parser.add_argument("--no-plot", action="store_true", help="Phase 1A 套件完成后跳过自动出图。")
     args = parser.parse_args()
 
-    env_cfg = EnvConfig()
-    scenario = build_default_26_item_scenario()
-    policy = _build_policy_from_args(args, env_cfg)
-    seeds = [args.seed_start + i for i in range(args.episodes)]
+    scenario = load_scenario_json(args.scenario)
+    env_cfg = apply_scenario_cost_rates(EnvConfig(), scenario)
+    results_dir = Path(args.results_dir)
+    is_smoke_dir = "_smoke_tmp" in str(results_dir).replace("\\", "/")
+    best_rule_cfg_path = (
+        Path(args.best_rule_config)
+        if args.best_rule_config
+        else (
+            results_dir / "best_rule_config.json"
+            if is_smoke_dir
+            else DEFAULT_BEST_RULE_CONFIG
+        )
+    )
+    seeds = (
+        list(args.seeds)
+        if args.seeds is not None
+        else [args.seed_start + i for i in range(args.episodes)]
+    )
 
+    if args.screen_rules:
+        grid_csv = results_dir / "rule_grid_screening.csv"
+        best_pol, recs = screen_rule_combinations(
+            scenario=scenario,
+            env_cfg=env_cfg,
+            eval_seed=int(seeds[0]),
+            out_csv=grid_csv,
+            best_config_path=best_rule_cfg_path,
+        )
+        print(
+            f"[RuleGrid] 36 组规则预筛完成 ({scenario.name}) -> {grid_csv}\n"
+            f"  Best-Rule Config -> {best_rule_cfg_path}\n"
+            f"  Top-3:"
+        )
+        for rec in recs[:3]:
+            print(
+                f"    #{rec['rank']} {rec['rule_name']} | TPC={rec['tpc']:.2f} | "
+                f"Makespan={rec['makespan']:.2f}h | Comp={rec['completion_rate']*100:.0f}%"
+            )
+        if not args.policy and not args.benchmark_suite:
+            return
+
+    if args.benchmark_suite == "phase1a":
+        _run_phase1a_suite(
+            scenario=scenario,
+            env_cfg=env_cfg,
+            seeds=seeds,
+            results_dir=results_dir,
+            best_rule_config=best_rule_cfg_path,
+            max_iters_ga=args.max_iters,
+            max_iters_alns=args.alns_iters,
+            time_limit_s=args.time_limit_s,
+            n_workers=args.n_workers,
+            pop_size=args.pop_size,
+            write_csv=not args.no_csv,
+            auto_plot=not args.no_plot,
+        )
+        return
+
+    if not args.policy:
+        parser.error("请指定 --policy、--screen-rules 或 --benchmark-suite")
+
+    if args.policy in ("memetic_ga", "alns"):
+        iters = args.max_iters if args.policy == "memetic_ga" else args.alns_iters
+        _run_metaheuristic_multi_seed(
+            algo=args.policy,
+            scenario=scenario,
+            env_cfg=env_cfg,
+            seeds=seeds,
+            results_dir=results_dir,
+            max_iters=iters,
+            time_limit_s=args.time_limit_s,
+            n_workers=args.n_workers,
+            pop_size=args.pop_size,
+            write_csv=not args.no_csv,
+        )
+        return
+
+    policy = _build_policy_from_args(args, scenario, env_cfg, best_rule_cfg_path)
     evaluate_policy(
         policy=policy,
         scenario=scenario,
         env_cfg=env_cfg,
         seeds=seeds,
         policy_name=args.policy,
-        scenario_name=args.scenario_name,
+        scenario_name=args.scenario_name or scenario.name,
         checkpoint_path=args.checkpoint,
         write_csv=not args.no_csv,
         algo_name=args.algo_name or args.policy,
         eval_mode=args.eval_mode,
         run_dir=args.run_dir,
+        results_dir=results_dir,
     )
 
 
