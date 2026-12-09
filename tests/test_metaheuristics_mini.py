@@ -69,10 +69,10 @@ def test_memetic_ga_and_alns_on_mini_6() -> None:
     best_rule_tpc = float(recs[0]["tpc"])
 
     ga = MemeticGASolver(
-        pop_size=16,
-        max_iters=25,
+        pop_size=20,
+        max_iters=45,
         time_limit_s=25.0,
-        local_search_steps=4,
+        local_search_steps=6,
         n_workers=1,
     )
     ga_res = ga.solve(sc, seed=0)
