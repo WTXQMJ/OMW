@@ -198,6 +198,12 @@ class MemeticGASolver(BaseMetaheuristicSolver):
         )
 
         # 第 0 代：注入 EDD / SPT / 同模成组 3 类热启动个体 + 随机个体
+        print(
+            f"[MemeticGA] seed={seed} 启动搜索 ({scenario.name}): "
+            f"pop={self.pop_size}, max_iters={self.max_iters}, "
+            f"time_limit={self.time_limit_s:.0f}s, workers={self.n_workers}",
+            flush=True,
+        )
         seed_genomes = build_heuristic_seed_genomes(scenario)
         population: List[np.ndarray] = [
             g.copy() for g in seed_genomes[: self.pop_size]
@@ -230,6 +236,8 @@ class MemeticGASolver(BaseMetaheuristicSolver):
         no_improve_gens = 0
         stop_reason = "max_iters"
         gen = 0
+        last_log_t = t_start
+        interrupted = False
 
         try:
             evals = _eval_batch(population)
@@ -248,6 +256,13 @@ class MemeticGASolver(BaseMetaheuristicSolver):
                     "completion_rate": float(best_eval["completion_rate"]),
                 }
             )
+            print(
+                f"[MemeticGA] seed={seed} | gen=0/{self.max_iters} | "
+                f"elapsed={time.perf_counter() - t_start:.1f}s/{self.time_limit_s:.0f}s | "
+                f"best_tpc={best_eval['tpc']:.2f} | comp={best_eval['completion_rate']*100:.0f}%",
+                flush=True,
+            )
+            last_log_t = time.perf_counter()
 
             n_elite = max(2, int(round(self.pop_size * self.elite_ratio)))
             temp = self.sa_init_temp
@@ -318,29 +333,43 @@ class MemeticGASolver(BaseMetaheuristicSolver):
                 population = [population[i] for i in order]
                 evals = [evals[i] for i in order]
 
+                improved = False
                 if float(evals[0]["fitness"]) < float(best_eval["fitness"]) - 1e-6:
                     best_genome = population[0].copy()
                     best_eval = dict(evals[0])
                     no_improve_gens = 0
+                    improved = True
                 else:
                     no_improve_gens += 1
 
                 temp = max(10.0, temp * self.sa_cooling)
+                now_t = time.perf_counter()
                 history.append(
                     {
                         "iter": gen,
-                        "elapsed_s": round(time.perf_counter() - t_start, 4),
+                        "elapsed_s": round(now_t - t_start, 4),
                         "best_tpc": float(best_eval["tpc"]),
                         "best_fitness": float(best_eval["fitness"]),
                         "completion_rate": float(best_eval["completion_rate"]),
                     }
                 )
+                if improved or (now_t - last_log_t) >= 5.0:
+                    print(
+                        f"[MemeticGA] seed={seed} | gen={gen}/{self.max_iters} | "
+                        f"elapsed={now_t - t_start:.1f}s/{self.time_limit_s:.0f}s | "
+                        f"best_tpc={best_eval['tpc']:.2f} | comp={best_eval['completion_rate']*100:.0f}%",
+                        flush=True,
+                    )
+                    last_log_t = now_t
 
             if (time.perf_counter() - t_start) >= self.time_limit_s and gen < self.max_iters:
                 stop_reason = "time_limit"
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
         finally:
             if pool is not None:
-                pool.shutdown(wait=True)
+                pool.shutdown(wait=not interrupted, cancel_futures=interrupted)
 
         assert best_eval is not None
         search_time_s = time.perf_counter() - t_start

@@ -330,6 +330,12 @@ class ALNSSolver(BaseMetaheuristicSolver):
             scenario=scenario, cfg=det_cfg, obs_mode="mode_b", sync_scenario_cfg=False
         )
 
+        print(
+            f"[ALNS] seed={seed} 启动搜索 ({scenario.name}): "
+            f"max_iters={self.max_iters}, time_limit={self.time_limit_s:.0f}s, "
+            f"workers={self.n_workers}",
+            flush=True,
+        )
         pool: Optional[ProcessPoolExecutor] = None
         if self.n_workers > 1:
             pool = ProcessPoolExecutor(
@@ -361,6 +367,8 @@ class ALNSSolver(BaseMetaheuristicSolver):
         history: List[Dict[str, Any]] = []
         stop_reason = "max_iters"
         it = 0
+        last_log_t = t_start
+        interrupted = False
 
         try:
             # 评估 3 组热启动初始解，选取最优者作为 ALNS 起点
@@ -383,6 +391,13 @@ class ALNSSolver(BaseMetaheuristicSolver):
                     "completion_rate": float(best_eval["completion_rate"]),
                 }
             )
+            print(
+                f"[ALNS] seed={seed} | iter=0/{self.max_iters} | "
+                f"elapsed={time.perf_counter() - t_start:.1f}s/{self.time_limit_s:.0f}s | "
+                f"best_tpc={best_eval['tpc']:.2f} | comp={best_eval['completion_rate']*100:.0f}%",
+                flush=True,
+            )
+            last_log_t = time.perf_counter()
 
             temp = self.sa_init_temp
             batch_sz = max(1, self.n_workers)
@@ -428,12 +443,14 @@ class ALNSSolver(BaseMetaheuristicSolver):
                 sel_eval = batch_evals[best_b_idx]
                 delta = float(sel_eval["fitness"]) - float(curr_eval["fitness"])
 
+                improved = False
                 if delta <= 0.0:
                     curr_genome = sel_g.copy()
                     curr_eval = dict(sel_eval)
                     if float(sel_eval["fitness"]) < float(best_eval["fitness"]) - 1e-6:
                         best_genome = sel_g.copy()
                         best_eval = dict(sel_eval)
+                        improved = True
                 elif rng.random() < math.exp(-delta / max(temp, 1e-6)):
                     curr_genome = sel_g.copy()
                     curr_eval = dict(sel_eval)
@@ -464,21 +481,33 @@ class ALNSSolver(BaseMetaheuristicSolver):
                     r_uses.fill(0.0)
 
                 temp = max(10.0, temp * self.sa_cooling)
+                now_t = time.perf_counter()
                 history.append(
                     {
                         "iter": it,
-                        "elapsed_s": round(time.perf_counter() - t_start, 4),
+                        "elapsed_s": round(now_t - t_start, 4),
                         "best_tpc": float(best_eval["tpc"]),
                         "best_fitness": float(best_eval["fitness"]),
                         "completion_rate": float(best_eval["completion_rate"]),
                     }
                 )
+                if improved or (now_t - last_log_t) >= 5.0:
+                    print(
+                        f"[ALNS] seed={seed} | iter={it}/{self.max_iters} | "
+                        f"elapsed={now_t - t_start:.1f}s/{self.time_limit_s:.0f}s | "
+                        f"best_tpc={best_eval['tpc']:.2f} | comp={best_eval['completion_rate']*100:.0f}%",
+                        flush=True,
+                    )
+                    last_log_t = now_t
 
             if (time.perf_counter() - t_start) >= self.time_limit_s and it < self.max_iters:
                 stop_reason = "time_limit"
+        except KeyboardInterrupt:
+            interrupted = True
+            raise
         finally:
             if pool is not None:
-                pool.shutdown(wait=True)
+                pool.shutdown(wait=not interrupted, cancel_futures=interrupted)
 
         search_time_s = time.perf_counter() - t_start
         best_policy = MetaHeuristicPolicy(

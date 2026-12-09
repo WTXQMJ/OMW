@@ -230,7 +230,8 @@ def evaluate_policy(
         f"TPC={summary['mean_tpc']:.2f} +/- {summary['std_tpc']:.2f} | "
         f"Comp={summary['completion_rate'] * 100:.1f}% | "
         f"Makespan={summary['mean_makespan_h']:.2f}h | "
-        f"WaitRatio={summary['wait_ratio'] * 100:.1f}%"
+        f"WaitRatio={summary['wait_ratio'] * 100:.1f}%",
+        flush=True,
     )
 
     if write_csv:
@@ -597,9 +598,14 @@ def _run_phase1a_suite(
         f"(best={alns_info['best_tpc']:.2f}, avg_search={alns_info['mean_search_time_s']:.1f}s)"
     )
 
-    # 5. 自动触发出版级绘图并校验 4 张核心图非空落盘
+    # 5. 自动触发出版级绘图并校验 4 张核心图非空落盘（强制无头 Agg 后端防远端 GUI 阻塞）
     if auto_plot and write_csv:
+        import matplotlib
+
+        matplotlib.use("Agg", force=True)
         from utils.plotter import plot_benchmark_comparison, plot_run_figures
+
+        print(f"[Phase1A Plot] 开始生成单跑与横向对比图表 -> {results_dir}", flush=True)
 
         for r_dir in (best_rule_paths.run_dir, ga_info["run_dir"], alns_info["run_dir"]):
             plot_run_figures(r_dir)
