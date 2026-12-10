@@ -5,6 +5,12 @@ from typing import Tuple
 
 from config.env_config import DEVICE
 
+# Gate-M 实测锁定的基准训练预算与更新密度常量（base_26.json 三种子定标）
+E_BENCHMARK: int = 2000
+ON_POLICY_EPU: int = 16
+OFF_POLICY_UPE: int = 16
+OFF_POLICY_WARMUP_EPISODES: int = 50
+
 
 @dataclass
 class TrainConfig:
@@ -18,9 +24,11 @@ class TrainConfig:
     hidden_dims: Tuple[int, ...] = (128, 128)
     activation: str = "tanh"
 
-    # Rollout & Trajectory Collection (Gate-M 调试初值，待 CP-1B.2 实测拐点后正式锁定)
-    rollout_episodes: int = 16
-    total_episodes: int = 2000
+    # Rollout & Trajectory Collection（已通过 Gate-M 锁定：E_BENCHMARK=2000, ON_POLICY_EPU=16）
+    rollout_episodes: int = ON_POLICY_EPU
+    total_episodes: int = E_BENCHMARK
+    off_policy_updates_per_episode: int = OFF_POLICY_UPE
+    off_policy_warmup_episodes: int = OFF_POLICY_WARMUP_EPISODES
     gamma: float = 0.99
     gae_lambda: float = 0.95
 
