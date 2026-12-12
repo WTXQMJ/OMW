@@ -904,25 +904,47 @@ def plot_disturbance_tail_risk(
     raw_csv: Union[str, Path],
     out_path: Union[str, Path],
     style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+    mc_raw_csv: Optional[Union[str, Path]] = None,
 ) -> Optional[Path]:
-    """Plot empirical CDF of TPC under disturbance scenarios with 95% CVaR marker."""
+    """绘制随机扰动下 TPC 经验 CDF 与 CVaR95 对比图（优先读 benchmark_mc_raw.csv 真实单局明细）。"""
     cfg = _resolve_cfg(style)
-    fields, rows = _read_csv_rows(Path(raw_csv))
-    if not rows or "algo_name" not in fields or "tpc" not in fields:
-        print("[SKIP] disturbance_tail_risk.png: benchmark_raw.csv missing required columns.")
-        return None
-
-    disturb_kws = ("disturb", "qc", "noise", "delay", "stochastic")
     grouped: Dict[str, List[float]] = {}
-    for r in rows:
-        scen = r.get("scenario_name", "").lower()
-        mode = r.get("eval_mode", "").lower()
-        if not (any(k in scen for k in disturb_kws) or any(k in mode for k in disturb_kws)):
-            continue
-        algo = r.get("algo_name", "").strip()
-        val = _safe_float(r.get("tpc"), float("nan"))
-        if algo and np.isfinite(val):
-            grouped.setdefault(algo, []).append(val)
+
+    # 优先读取 CRN 蒙特卡洛单局级明细表 benchmark_mc_raw.csv（真实 5x50=250 局分布）
+    mc_path = Path(mc_raw_csv) if mc_raw_csv is not None else (Path(raw_csv).parent / "benchmark_mc_raw.csv")
+    if mc_path.exists() and mc_path.stat().st_size > 0:
+        mc_fields, mc_rows = _read_csv_rows(mc_path)
+        if mc_rows and "algo_name" in mc_fields and "tpc" in mc_fields:
+            for r in mc_rows:
+                pert = (r.get("perturbation_name") or "").strip().lower()
+                if pert == "det":
+                    continue
+                algo = r.get("algo_name", "").strip()
+                val = _safe_float(r.get("tpc"), float("nan"))
+                if algo and np.isfinite(val):
+                    grouped.setdefault(algo, []).append(val)
+
+    # 若无 benchmark_mc_raw.csv，回退扫描 benchmark_raw.csv 中的非 det 扰动记录
+    if not grouped:
+        fields, rows = _read_csv_rows(Path(raw_csv))
+        if not rows or "algo_name" not in fields or "tpc" not in fields:
+            print("[SKIP] disturbance_tail_risk.png: no MC or disturbance records found.")
+            return None
+
+        disturb_kws = ("disturb", "qc", "noise", "delay", "stochastic", "transit", "mc_")
+        for r in rows:
+            pert = (r.get("perturbation_name") or "").strip().lower()
+            scen = r.get("scenario_name", "").lower()
+            mode = r.get("eval_mode", "").lower()
+            is_stoch = (pert != "" and pert != "det") or any(
+                k in scen for k in disturb_kws
+            ) or any(k in mode for k in disturb_kws)
+            if not is_stoch:
+                continue
+            algo = r.get("algo_name", "").strip()
+            val = _safe_float(r.get("tpc"), float("nan"))
+            if algo and np.isfinite(val):
+                grouped.setdefault(algo, []).append(val)
 
     if not grouped:
         print("[SKIP] disturbance_tail_risk.png: no disturbance scenario records found.")
@@ -1008,6 +1030,7 @@ def plot_benchmark_comparison(
 
     summary_csv = res_path / "benchmark_summary.csv"
     raw_csv = res_path / "benchmark_raw.csv"
+    mc_raw_csv = res_path / "benchmark_mc_raw.csv"
 
     for res in (
         plot_cost_breakdown_stacked(summary_csv, target_dir / "cost_breakdown_stacked.png", cfg),
@@ -1016,7 +1039,7 @@ def plot_benchmark_comparison(
         plot_ablation_comparison(summary_csv, target_dir / "ablation_comparison.png", cfg, ablation_algos=ablation_algos),
         plot_action_distribution(summary_csv, target_dir / "action_distribution.png", cfg),
         plot_scale_runtime_dual_axis(summary_csv, target_dir / "scale_runtime_dual_axis.png", cfg),
-        plot_disturbance_tail_risk(raw_csv, target_dir / "disturbance_tail_risk.png", cfg),
+        plot_disturbance_tail_risk(raw_csv, target_dir / "disturbance_tail_risk.png", cfg, mc_raw_csv=mc_raw_csv),
     ):
         if res is not None:
             saved.append(res)

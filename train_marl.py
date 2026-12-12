@@ -9,6 +9,7 @@ import numpy as np
 
 from algo.registry import create_trainer, list_algos
 from config.env_config import EnvConfig, PROJECT_ROOT, RESULTS_DIR
+from config.perturbation_schema import PerturbationConfig, load_perturbation_json
 from config.scenario_schema import (
     ScenarioConfig,
     apply_scenario_cost_rates,
@@ -22,6 +23,7 @@ from config.train_config import (
     TrainConfig,
 )
 from env_wrappers.omw_aec_env import OMWAECEnv
+from env_wrappers.stochastic_engine import make_omw_env
 
 
 DEFAULT_SCENARIO_PATH: Path = PROJECT_ROOT / "configs" / "scenarios" / "base_26.json"
@@ -156,6 +158,17 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="预训练权重路径（传入后自动激活 finetune_mode=True）。",
     )
+    parser.add_argument(
+        "--perturbation",
+        type=str,
+        default="",
+        help="正交随机扰动 JSON 路径（留空或 det.json 透传冻结原版 OMWEnv）。",
+    )
+    parser.add_argument(
+        "--enable-transit-obs-ext",
+        action="store_true",
+        help="开启在途交通扩展观测特征（TA 8->11, AA 8->9, Critic 25->29 / 28->32）。",
+    )
     parser.add_argument("--no-csv", action="store_true", help="终评跳过写入主表 CSV。")
     parser.add_argument("--auto-plot", action="store_true", help="终评后自动输出单跑诊断图。")
     parser.add_argument("--wandb", action="store_true", help="启用 W&B 日志。")
@@ -188,6 +201,7 @@ def _build_train_config(
         lr_actor=args.lr_actor,
         lr_critic=args.lr_critic,
         finetune_mode=bool(args.pretrained_ckpt),
+        enable_transit_obs_ext=bool(args.enable_transit_obs_ext),
         use_scale_grad_norm=use_scale_grad_norm,
         seed=seed,
         eval_interval=args.eval_interval,
@@ -212,6 +226,7 @@ def run_single_seed(
     seed: int,
     main_scenario: ScenarioConfig,
     scenario_list: Optional[List[ScenarioConfig]],
+    perturbation: Optional[PerturbationConfig] = None,
 ) -> Dict[str, Any]:
     """实例化注册算法训练器并执行单随机种子端到端训练。"""
     resolved_scenario_name = args.scenario_name or main_scenario.name
@@ -225,13 +240,14 @@ def run_single_seed(
         use_scale_grad_norm=bool(scenario_list and len(scenario_list) > 1),
     )
 
-    # 通过 OMWAECEnv 动态探测精确 obs_spec，供异构网络与 mode_a 零硬编码构建
-    probe_env = OMWAECEnv(
+    # 通过 make_omw_env + OMWAECEnv 动态探测精确 obs_spec（含可选在途扩展维度）
+    raw_probe = make_omw_env(
         scenario=main_scenario,
         cfg=env_cfg,
-        obs_mode=train_cfg.obs_mode,
-        sync_scenario_cfg=False,
+        perturbation=perturbation,
+        enable_transit_obs_ext=bool(train_cfg.enable_transit_obs_ext),
     )
+    probe_env = OMWAECEnv(base_env=raw_probe, obs_mode=train_cfg.obs_mode)
     trainer = create_trainer(
         name=args.algo,
         env_cfg=env_cfg,
@@ -246,6 +262,7 @@ def run_single_seed(
         pretrained_ckpt=args.pretrained_ckpt,
         write_csv=not bool(args.no_csv),
         auto_plot=bool(args.auto_plot),
+        perturbation=perturbation,
     )
 
 
@@ -253,6 +270,9 @@ def main() -> None:
     """统一 MARL 多随机种子训练主入口。"""
     args = parse_args()
     main_scenario = load_scenario_json(args.scenario)
+    perturbation: Optional[PerturbationConfig] = (
+        load_perturbation_json(args.perturbation) if args.perturbation else None
+    )
     scenario_list: Optional[List[ScenarioConfig]] = (
         [load_scenario_json(p) for p in args.scenario_list]
         if args.scenario_list
@@ -264,7 +284,9 @@ def main() -> None:
 
     results: List[Dict[str, Any]] = []
     for s in seed_list:
-        results.append(run_single_seed(args, s, main_scenario, scenario_list))
+        results.append(
+            run_single_seed(args, s, main_scenario, scenario_list, perturbation=perturbation)
+        )
 
     tpcs = [r["tpc"] for r in results]
     comps = [r["completion_rate"] for r in results]

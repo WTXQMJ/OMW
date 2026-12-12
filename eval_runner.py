@@ -32,12 +32,14 @@ from config.env_config import (
     create_run_dir,
     save_config_snapshot,
 )
+from config.perturbation_schema import PerturbationConfig, load_perturbation_json
 from config.scenario_schema import (
     ScenarioConfig,
     apply_scenario_cost_rates,
     load_scenario_json,
 )
 from env_wrappers.omw_aec_env import OMWAECEnv
+from env_wrappers.stochastic_engine import make_omw_env
 from utils.logger import BenchmarkLogger
 
 
@@ -89,6 +91,15 @@ def assert_post_eval_gate(env: OMWAECEnv, info: Dict[str, Any]) -> None:
     )
 
 
+def _compute_cvar95(values: Sequence[float]) -> float:
+    """计算最差 5% 上尾条件风险价值 CVaR95（空序列返回 0.0）。"""
+    if not values:
+        return 0.0
+    arr = np.sort(np.asarray(values, dtype=np.float64))
+    q95_idx = max(0, int(np.ceil(0.95 * len(arr))) - 1)
+    return float(np.mean(arr[q95_idx:]))
+
+
 def evaluate_policy(
     policy: BasePolicy,
     scenario: ScenarioConfig,
@@ -104,9 +115,14 @@ def evaluate_policy(
     run_dir: str = "",
     results_dir: Optional[Path] = None,
     obs_mode: str = "mode_b",
+    perturbation: Optional[PerturbationConfig] = None,
+    enable_transit_obs_ext: bool = False,
+    model_seed: Any = "",
+    write_mc_csv: bool = False,
 ) -> Dict[str, Any]:
-    """在物理确定性口径（alpha=0, soft_mask=False）下评测任意 BasePolicy 并执行 Post-Eval Gate。"""
+    """在物理确定性或 CRN 随机扰动口径（alpha=0, soft_mask=False）下评测策略并执行双表分流与账本门禁。"""
     resolved_scenario_name = scenario_name or scenario.name
+    pert_name = perturbation.name if perturbation is not None else "det"
     eval_cfg = apply_scenario_cost_rates(
         replace(
             env_cfg,
@@ -116,11 +132,15 @@ def evaluate_policy(
         ),
         scenario,
     )
-    env = OMWAECEnv(
+    raw_env = make_omw_env(
         scenario=scenario,
         cfg=eval_cfg,
+        perturbation=perturbation,
+        enable_transit_obs_ext=bool(enable_transit_obs_ext),
+    )
+    env = OMWAECEnv(
+        base_env=raw_env,
         obs_mode=obs_mode,
-        sync_scenario_cfg=False,
     )
 
     tpcs: List[float] = []
@@ -135,10 +155,13 @@ def evaluate_policy(
     jit_hoist_ratios: List[float] = []
     mold_switch_counts: List[float] = []
     total_trips_list: List[float] = []
+    rework_counts: List[float] = []
     inference_times: List[float] = []
     trunc_penalties: List[float] = []
     breakdowns: Dict[str, List[float]] = {k: [] for k in COST_KEYS}
+    mc_episode_rows: List[Dict[str, Any]] = []
 
+    resolved_algo = algo_name or policy_name
     seed_list = list(seeds)
     for seed in seed_list:
         t_ep_start = time.perf_counter()
@@ -165,14 +188,15 @@ def evaluate_policy(
 
         assert_post_eval_gate(env, info)
         inference_times.append(time.perf_counter() - t_ep_start)
-        tpcs.append(float(info["total_cost"]))
+        ep_tpc = float(info["total_cost"])
+        tpcs.append(ep_tpc)
         t_now = float(info["t_now"])
         makespans.append(t_now)
         is_completed = bool(info["terminated"]) and not bool(info["is_max_time_fail"])
-        completed_flags.append(1.0 if is_completed else 0.0)
-        on_time_flags.append(
-            1.0 if (is_completed and t_now <= scenario.t_deadline) else 0.0
-        )
+        comp_f = 1.0 if is_completed else 0.0
+        on_time_f = 1.0 if (is_completed and t_now <= scenario.t_deadline) else 0.0
+        completed_flags.append(comp_f)
+        on_time_flags.append(on_time_f)
         valid_steps_list.append(int(info["valid_steps"]))
         wait_ratios.append(ep_wait_count / max(1, ep_steps))
         pa_wait_ratios.append(ag_waits["PA"] / max(1, ag_steps["PA"]))
@@ -182,29 +206,68 @@ def evaluate_policy(
         jit_hoist_ratios.append(env.engine.jit_hoist_count / max(1, total_hoists))
         mold_switch_counts.append(float(env.engine.mold_switch_count))
         total_trips_list.append(float(env.engine.total_trips))
-        trunc_penalties.append(float(info["trunc_fail_penalty"]))
+        ep_rework = int(info.get("rework_count", 0))
+        rework_counts.append(float(ep_rework))
+        ep_fail_pen = float(info["trunc_fail_penalty"])
+        trunc_penalties.append(ep_fail_pen)
 
         bd = info["cost_breakdown"]
         for k in COST_KEYS:
             breakdowns[k].append(float(bd[k]))
 
-    resolved_algo = algo_name or policy_name
+        if write_mc_csv:
+            mc_episode_rows.append(
+                {
+                    "algo_name": resolved_algo,
+                    "scenario_name": resolved_scenario_name,
+                    "perturbation_name": pert_name,
+                    "model_seed": model_seed,
+                    "mc_seed": int(seed),
+                    "tpc": ep_tpc,
+                    "makespan": t_now,
+                    "completion_rate": comp_f,
+                    "on_time_rate": on_time_f,
+                    "rework_count": ep_rework,
+                    "cost_setup": float(bd["setup"]),
+                    "cost_trip": float(bd["trip"]),
+                    "cost_hold": float(bd["hold"]),
+                    "cost_site_occ": float(bd["site_occ"]),
+                    "cost_demurrage": float(bd["demurrage"]),
+                    "cost_crane_idle": float(bd["crane_idle"]),
+                    "cost_deadline": float(bd["deadline"]),
+                    "cost_fail_penalty": ep_fail_pen,
+                    "eval_mode": eval_mode,
+                    "run_dir": str(run_dir),
+                }
+            )
+
     seed_label: Any = (
-        int(seed_list[0])
-        if len(seed_list) == 1
-        else (f"{seed_list[0]}..{seed_list[-1]}" if seed_list else "")
+        model_seed
+        if model_seed != ""
+        else (
+            int(seed_list[0])
+            if len(seed_list) == 1
+            else (f"{seed_list[0]}..{seed_list[-1]}" if seed_list else "")
+        )
     )
+    tpc_cvar95 = _compute_cvar95(tpcs)
+    makespan_cvar95 = _compute_cvar95(makespans)
+    rework_mean = float(np.mean(rework_counts)) if rework_counts else 0.0
 
     summary: Dict[str, Any] = {
         "algo_name": resolved_algo,
         "policy_name": policy_name,
         "scenario_name": resolved_scenario_name,
+        "perturbation_name": pert_name,
         "episodes": len(seed_list),
         "mean_tpc": float(np.mean(tpcs)),
         "std_tpc": float(np.std(tpcs)),
+        "tpc_cvar95": tpc_cvar95,
         "completion_rate": float(np.mean(completed_flags)),
         "on_time_rate": float(np.mean(on_time_flags)),
         "mean_makespan_h": float(np.mean(makespans)),
+        "makespan_cvar95": makespan_cvar95,
+        "rework_count_mean": rework_mean,
         "wait_ratio": float(np.mean(wait_ratios)),
         "pa_wait_ratio": float(np.mean(pa_wait_ratios)),
         "ta_hold_ratio": float(np.mean(ta_hold_ratios)),
@@ -226,11 +289,10 @@ def evaluate_policy(
     }
 
     print(
-        f"[Eval] {policy_name} ({resolved_scenario_name}, n={len(seed_list)}): "
+        f"[Eval] {policy_name} ({resolved_scenario_name}/{pert_name}, n={len(seed_list)}): "
         f"TPC={summary['mean_tpc']:.2f} +/- {summary['std_tpc']:.2f} | "
-        f"Comp={summary['completion_rate'] * 100:.1f}% | "
-        f"Makespan={summary['mean_makespan_h']:.2f}h | "
-        f"WaitRatio={summary['wait_ratio'] * 100:.1f}%",
+        f"CVaR95={tpc_cvar95:.2f} | Comp={summary['completion_rate'] * 100:.1f}% | "
+        f"Makespan={summary['mean_makespan_h']:.2f}h | Rework={rework_mean:.2f}",
         flush=True,
     )
 
@@ -252,9 +314,12 @@ def evaluate_policy(
             "cost_deadline": summary["cost_deadline"],
             "cost_fail_penalty": summary["mean_trunc_fail_penalty"],
             "tpc": summary["mean_tpc"],
+            "tpc_cvar95": tpc_cvar95,
             "makespan": summary["mean_makespan_h"],
+            "makespan_cvar95": makespan_cvar95,
             "completion_rate": summary["completion_rate"],
             "on_time_rate": summary["on_time_rate"],
+            "rework_count_mean": rework_mean,
             "inference_time_s": summary["inference_time_s"],
             "jit_hoist_ratio": summary["jit_hoist_ratio"],
             "mold_switch_count": summary["mold_switch_count"],
@@ -263,6 +328,7 @@ def evaluate_policy(
             "ta_hold_ratio": summary["ta_hold_ratio"],
             "aa_idle_ratio": summary["aa_idle_ratio"],
             "scenario_name": resolved_scenario_name,
+            "perturbation_name": pert_name,
             "seed": seed_label,
             "eval_mode": eval_mode,
             "run_dir": str(run_dir),
@@ -271,6 +337,13 @@ def evaluate_policy(
             raw_row, results_dir=target_res_dir
         )
         print(f"[Eval] Appended raw -> {raw_path} | Updated summary -> {summary_path}")
+
+        if write_mc_csv and mc_episode_rows:
+            run_mc_path = (Path(run_dir) / "logs" / "mc_episodes_raw.csv") if run_dir else None
+            mc_path = active_logger.log_mc_episodes(
+                mc_episode_rows, results_dir=target_res_dir, run_mc_csv=run_mc_path
+            )
+            print(f"[Eval] Appended {len(mc_episode_rows)} MC episodes -> {mc_path}")
 
     return summary
 
@@ -283,8 +356,10 @@ def export_deterministic_trace(
     out_path: Path,
     metadata: Optional[Dict[str, Any]] = None,
     obs_mode: str = "mode_b",
+    perturbation: Optional[PerturbationConfig] = None,
+    enable_transit_obs_ext: bool = False,
 ) -> Path:
-    """在 enable_trace=True 下执行 1 局确定性推理并导出标准 best_trace.json。"""
+    """在 enable_trace=True 下执行 1 局确定性/指定扰动推理并导出标准 best_trace.json。"""
     trace_cfg = apply_scenario_cost_rates(
         replace(
             env_cfg,
@@ -295,11 +370,15 @@ def export_deterministic_trace(
         ),
         scenario,
     )
-    env = OMWAECEnv(
+    raw_env = make_omw_env(
         scenario=scenario,
         cfg=trace_cfg,
+        perturbation=perturbation,
+        enable_transit_obs_ext=bool(enable_transit_obs_ext),
+    )
+    env = OMWAECEnv(
+        base_env=raw_env,
         obs_mode=obs_mode,
-        sync_scenario_cfg=False,
     )
     policy.bind_env(env)
     policy.reset_episode()
@@ -652,20 +731,43 @@ def _build_policy_from_args(
     if args.policy == "mappo":
         if not args.checkpoint:
             raise ValueError("--checkpoint is required when --policy mappo")
-        from algo.mappo_trainer import MAPPOPolicy
-        from config.train_config import TrainConfig
+        from algo.registry import load_policy
 
-        train_cfg = TrainConfig()
-        return MAPPOPolicy.from_checkpoint(
-            args.checkpoint, env_cfg=env_cfg, train_cfg=train_cfg
-        )
+        return load_policy("mappo", args.checkpoint, env_cfg=env_cfg)
+
+    # 支持通过注册中心加载任意 Phase 2/3 MARL 算法检查点
+    from algo.registry import list_algos, load_policy
+
+    if args.policy in set(list_algos()):
+        if not args.checkpoint:
+            raise ValueError(f"--checkpoint is required when --policy {args.policy}")
+        return load_policy(args.policy, args.checkpoint, env_cfg=env_cfg)
+
     raise ValueError(f"Unsupported policy: {args.policy}")
 
 
 def main() -> None:
-    """统一命令行评测入口。"""
+    """统一命令行评测入口（支持确定性、CRN 50 局蒙特卡洛与全算法注册中心加载）。"""
+    from algo.registry import list_algos
+
+    policy_choices = sorted(
+        set(
+            [
+                "",
+                "heuristic",
+                "best_rule",
+                "naive_fifo",
+                "random",
+                "memetic_ga",
+                "alns",
+                "genome",
+                "mappo",
+            ]
+            + list_algos()
+        )
+    )
     parser = argparse.ArgumentParser(
-        description="OMW 统一物理账本评测、36 组规则预筛与 Phase 1A 四级标尺定标入口"
+        description="OMW 统一物理账本评测、36 组规则预筛、Phase 1A 定标与 Phase 3 CRN 蒙特卡洛入口"
     )
     parser.add_argument(
         "--scenario",
@@ -674,21 +776,49 @@ def main() -> None:
         help="外部算例 JSON 文件路径（默认 configs/scenarios/base_26.json）。",
     )
     parser.add_argument(
+        "--perturbation",
+        type=str,
+        default="",
+        help="正交随机扰动 JSON 路径（留空或 det.json 为全确定性基线）。",
+    )
+    parser.add_argument(
+        "--mc-episodes",
+        "--mc_episodes",
+        dest="mc_episodes",
+        type=int,
+        default=0,
+        help="CRN 蒙特卡洛评测局数（>0 时使用固定共享种子池 1000..1000+N-1 并双表分流落盘）。",
+    )
+    parser.add_argument(
+        "--mc-seed-start",
+        type=int,
+        default=1000,
+        help="CRN 共享扰动起始种子（默认 1000）。",
+    )
+    parser.add_argument(
+        "--enable-transit-obs-ext",
+        action="store_true",
+        help="开启在途交通扩展观测（TA 11 维, AA 9 维, Critic 29/32 维）。",
+    )
+    parser.add_argument(
+        "--obs-mode",
+        type=str,
+        default="mode_b",
+        choices=["mode_b", "mode_a"],
+        help="评测观测模式（mode_b | mode_a）。",
+    )
+    parser.add_argument(
+        "--model-seed",
+        type=str,
+        default="",
+        help="待评模型的训练随机种子标识（写入 benchmark_mc_raw.csv）。",
+    )
+    parser.add_argument(
         "--policy",
         type=str,
         default="",
-        choices=[
-            "",
-            "heuristic",
-            "best_rule",
-            "naive_fifo",
-            "random",
-            "memetic_ga",
-            "alns",
-            "genome",
-            "mappo",
-        ],
-        help="单策略评测类型。",
+        choices=policy_choices,
+        help="单策略评测类型（支持规则、静态基因与所有已注册 MARL 算法）。",
     )
     parser.add_argument(
         "--screen-rules",
@@ -745,6 +875,9 @@ def main() -> None:
     args = parser.parse_args()
 
     scenario = load_scenario_json(args.scenario)
+    perturbation: Optional[PerturbationConfig] = (
+        load_perturbation_json(args.perturbation) if args.perturbation else None
+    )
     env_cfg = apply_scenario_cost_rates(EnvConfig(), scenario)
     results_dir = Path(args.results_dir)
     is_smoke_dir = "_smoke_tmp" in str(results_dir).replace("\\", "/")
@@ -757,11 +890,13 @@ def main() -> None:
             else DEFAULT_BEST_RULE_CONFIG
         )
     )
-    seeds = (
-        list(args.seeds)
-        if args.seeds is not None
-        else [args.seed_start + i for i in range(args.episodes)]
-    )
+    use_mc = int(args.mc_episodes) > 0
+    if use_mc:
+        seeds = [int(args.mc_seed_start) + i for i in range(int(args.mc_episodes))]
+    elif args.seeds is not None:
+        seeds = list(args.seeds)
+    else:
+        seeds = [args.seed_start + i for i in range(args.episodes)]
 
     if args.screen_rules:
         grid_csv = results_dir / "rule_grid_screening.csv"
@@ -822,6 +957,9 @@ def main() -> None:
         return
 
     policy = _build_policy_from_args(args, scenario, env_cfg, best_rule_cfg_path)
+    resolved_eval_mode = (
+        "mc_crn" if (use_mc and args.eval_mode == "deterministic") else args.eval_mode
+    )
     evaluate_policy(
         policy=policy,
         scenario=scenario,
@@ -832,9 +970,14 @@ def main() -> None:
         checkpoint_path=args.checkpoint,
         write_csv=not args.no_csv,
         algo_name=args.algo_name or args.policy,
-        eval_mode=args.eval_mode,
+        eval_mode=resolved_eval_mode,
         run_dir=args.run_dir,
         results_dir=results_dir,
+        obs_mode=args.obs_mode,
+        perturbation=perturbation,
+        enable_transit_obs_ext=bool(args.enable_transit_obs_ext),
+        model_seed=args.model_seed,
+        write_mc_csv=use_mc,
     )
 
 

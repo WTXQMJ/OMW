@@ -392,6 +392,8 @@ class BaseMARLTrainer(ABC):
                     run_dir=str(run_paths.run_dir),
                     results_dir=resolved_results_dir,
                     obs_mode=self.train_cfg.obs_mode,
+                    perturbation=perturbation,
+                    enable_transit_obs_ext=bool(self.train_cfg.enable_transit_obs_ext),
                 )
                 degeneracy_monitor.inspect(
                     progress=progress,
@@ -438,6 +440,10 @@ class BaseMARLTrainer(ABC):
                         seed=eval_seeds[0],
                         out_path=best_trace_path,
                         obs_mode=self.train_cfg.obs_mode,
+                        perturbation=perturbation,
+                        enable_transit_obs_ext=bool(
+                            self.train_cfg.enable_transit_obs_ext
+                        ),
                         metadata={
                             "algo_name": self.train_cfg.algo_name,
                             "scenario_name": self.train_cfg.scenario_name,
@@ -507,6 +513,9 @@ class BaseMARLTrainer(ABC):
             run_dir=str(run_paths.run_dir),
             results_dir=resolved_results_dir,
             obs_mode=self.train_cfg.obs_mode,
+            perturbation=perturbation,
+            enable_transit_obs_ext=bool(self.train_cfg.enable_transit_obs_ext),
+            model_seed=self.train_cfg.seed,
         )
 
         logger.close()
