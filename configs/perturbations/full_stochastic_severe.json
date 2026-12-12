@@ -1,0 +1,20 @@
+{
+  "name": "full_stochastic_severe",
+  "description": "重度全扰动：高三方质检报废率 + 高方差拥堵长尾 + 高频 Mode B 随机外单。",
+  "p_qc_pa": 0.06,
+  "p_qc_ta": 0.03,
+  "p_qc_aa": 0.03,
+  "max_rework_per_item": 3,
+  "t_transit_mean": 3.0,
+  "t_transit_std": 1.0,
+  "transit_dist": "lognormal",
+  "congestion_prob": 0.15,
+  "congestion_delay_mean": 4.5,
+  "congestion_delay_std": 1.5,
+  "t_transit_max_mult": 4.0,
+  "ext_order_stochastic": true,
+  "ext_arrival_rate": 0.006,
+  "ext_duration_mean": 16.0,
+  "ext_duration_std": 4.0,
+  "ext_max_windows_per_bed": 8
+}

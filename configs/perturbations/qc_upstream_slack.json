@@ -1,0 +1,20 @@
+{
+  "name": "qc_upstream_slack",
+  "description": "上游偷懒漏检对照工况（p_qc_pa=0.01, p_qc_ta=0.02, p_qc_aa=0.06），量化下游工地爆雷代价。",
+  "p_qc_pa": 0.01,
+  "p_qc_ta": 0.02,
+  "p_qc_aa": 0.06,
+  "max_rework_per_item": 3,
+  "t_transit_mean": null,
+  "t_transit_std": 0.0,
+  "transit_dist": "lognormal",
+  "congestion_prob": 0.0,
+  "congestion_delay_mean": 0.0,
+  "congestion_delay_std": 0.0,
+  "t_transit_max_mult": 4.0,
+  "ext_order_stochastic": false,
+  "ext_arrival_rate": 0.0,
+  "ext_duration_mean": 0.0,
+  "ext_duration_std": 0.0,
+  "ext_max_windows_per_bed": 6
+}

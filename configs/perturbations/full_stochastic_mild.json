@@ -1,0 +1,20 @@
+{
+  "name": "full_stochastic_mild",
+  "description": "中度全扰动：三方质检 + 交通波动 + Mode B 随机外单全开。",
+  "p_qc_pa": 0.03,
+  "p_qc_ta": 0.015,
+  "p_qc_aa": 0.015,
+  "max_rework_per_item": 3,
+  "t_transit_mean": 2.0,
+  "t_transit_std": 0.5,
+  "transit_dist": "lognormal",
+  "congestion_prob": 0.08,
+  "congestion_delay_mean": 2.5,
+  "congestion_delay_std": 0.8,
+  "t_transit_max_mult": 4.0,
+  "ext_order_stochastic": true,
+  "ext_arrival_rate": 0.003,
+  "ext_duration_mean": 10.0,
+  "ext_duration_std": 2.5,
+  "ext_max_windows_per_bed": 6
+}

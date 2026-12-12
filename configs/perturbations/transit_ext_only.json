@@ -1,0 +1,20 @@
+{
+  "name": "transit_ext_only",
+  "description": "纯交通时延波动（含偶发拥堵长尾）+ Mode B 随机外部订单，三方质检失效率=0。",
+  "p_qc_pa": 0.0,
+  "p_qc_ta": 0.0,
+  "p_qc_aa": 0.0,
+  "max_rework_per_item": 3,
+  "t_transit_mean": 2.0,
+  "t_transit_std": 0.6,
+  "transit_dist": "lognormal",
+  "congestion_prob": 0.10,
+  "congestion_delay_mean": 3.0,
+  "congestion_delay_std": 1.0,
+  "t_transit_max_mult": 4.0,
+  "ext_order_stochastic": true,
+  "ext_arrival_rate": 0.004,
+  "ext_duration_mean": 12.0,
+  "ext_duration_std": 3.0,
+  "ext_max_windows_per_bed": 6
+}
