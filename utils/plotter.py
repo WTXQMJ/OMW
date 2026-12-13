@@ -576,7 +576,17 @@ def plot_ablation_comparison(
         print("[SKIP] ablation_comparison.png: benchmark_summary.csv missing or lacks required columns.")
         return None
 
-    ablation_keywords = ("ablation", "no_popart", "no_mask", "no_pbrs", "shared_onehot", "mlp", "alpha_", "mode_a")
+    ablation_keywords = (
+        "ablation",
+        "wo_",
+        "no_popart",
+        "no_mask",
+        "no_pbrs",
+        "shared_onehot",
+        "mlp",
+        "alpha_",
+        "mode_a",
+    )
     if ablation_algos:
         allowed = set(ablation_algos)
         ab_rows = [r for r in rows if r.get("algo_name", "") in allowed]
@@ -585,6 +595,19 @@ def plot_ablation_comparison(
             r for r in rows
             if any(kw in r.get("algo_name", "").lower() for kw in ablation_keywords)
         ]
+        # 若存在消融变体且同算例存在对应完整基线（如 mappo / happo），自动纳入首条作基准参照
+        if ab_rows:
+            existing_names = {r.get("algo_name", "") for r in ab_rows}
+            base_candidates = {
+                r.get("algo_name", "").split("_wo_")[0].split("_mode_a")[0]
+                for r in ab_rows
+            }
+            for r in rows:
+                name = r.get("algo_name", "")
+                pert = (r.get("perturbation_name") or "det").strip() or "det"
+                if name in base_candidates and name not in existing_names and pert == "det":
+                    ab_rows.insert(0, r)
+                    existing_names.add(name)
 
     if len(ab_rows) < 2:
         print("[SKIP] ablation_comparison.png: fewer than 2 ablation variants present in benchmark_summary.csv.")
@@ -854,8 +877,9 @@ def plot_scale_runtime_dual_axis(
     summary_csv: Union[str, Path],
     out_path: Union[str, Path],
     style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+    perturbation_filter: Optional[str] = "det",
 ) -> Optional[Path]:
-    """Plot multi-scale (26/30/60/120/180) TPC and inference runtime with twinx()."""
+    """第 12 号图：按算法分曲线绘制跨规模（26/~30/~60/~120/~180）TPC（左轴）与单局求解耗时（右轴 twinx）。"""
     cfg = _resolve_cfg(style)
     fields, rows = _read_csv_rows(Path(summary_csv))
     required = {"scenario_name", "tpc_mean", "inference_time_s_mean"}
@@ -863,40 +887,106 @@ def plot_scale_runtime_dual_axis(
         print("[SKIP] scale_runtime_dual_axis.png: benchmark_summary.csv missing required columns.")
         return None
 
-    scale_points: Dict[int, List[Tuple[float, float]]] = {}
-    for r in rows:
+    # 优先过滤指定扰动工况（默认 det），防 det 与 severe 混画；无匹配时自动回退全部行
+    if perturbation_filter and "perturbation_name" in fields:
+        filtered = [
+            r for r in rows
+            if ((r.get("perturbation_name") or "det").strip() or "det") == perturbation_filter
+        ]
+        use_rows = filtered if filtered else rows
+    else:
+        use_rows = rows
+
+    # 按 algo_name -> {n_items: (tpc_mean, runtime_s)} 分组，动态解析任意 scale_{N} 真实块数
+    algo_series: Dict[str, Dict[int, List[Tuple[float, float]]]] = {}
+    all_scales: set[int] = set()
+    for r in use_rows:
         n_items = _parse_scale_size(r.get("scenario_name", ""))
         if n_items is None:
             continue
+        algo = (r.get("algo_name") or "algo").strip() or "algo"
         tpc = _safe_float(r.get("tpc_mean"), float("nan"))
         rt = _safe_float(r.get("inference_time_s_mean"), float("nan"))
         if np.isfinite(tpc) and np.isfinite(rt):
-            scale_points.setdefault(n_items, []).append((tpc, rt))
+            algo_series.setdefault(algo, {}).setdefault(n_items, []).append((tpc, rt))
+            all_scales.add(n_items)
 
-    if len(scale_points) < 2:
+    # 仅保留覆盖 >= 2 个规模的算法曲线
+    valid_algos = {
+        algo: sc_map for algo, sc_map in algo_series.items() if len(sc_map) >= 2
+    }
+    if len(all_scales) < 2 or not valid_algos:
         print("[SKIP] scale_runtime_dual_axis.png: fewer than 2 problem scales available.")
         return None
 
-    scales = sorted(scale_points.keys())
-    tpc_vals = [float(np.mean([p[0] for p in scale_points[s]])) for s in scales]
-    rt_vals = [float(np.mean([p[1] for p in scale_points[s]])) for s in scales]
+    # 若存在 best_rule，计算各算法跨规模平均相对成本降幅用于图例标注
+    best_rule_tpc: Dict[int, float] = {}
+    if "best_rule" in valid_algos:
+        for sc_n, pts in valid_algos["best_rule"].items():
+            best_rule_tpc[sc_n] = float(np.mean([p[0] for p in pts]))
 
-    fig, ax1 = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    fig, ax1 = plt.subplots(figsize=cfg.figsize_wide, constrained_layout=True)
     style_axes(ax1, cfg)
     ax2 = ax1.twinx()
     style_axes(ax2, cfg, show_right_spine=True)
 
-    l1 = ax1.plot(scales, tpc_vals, color="#2B5B84", linewidth=cfg.main_lw, marker="o", label="Total Project Cost (CNY)")
-    l2 = ax2.plot(scales, rt_vals, color="#D55E00", linewidth=cfg.ref_lw, linestyle="--", marker="s", label="Inference Time (s)")
+    all_rts: List[float] = []
+    legend_handles = []
+    legend_labels: List[str] = []
+
+    for idx, (algo, sc_map) in enumerate(sorted(valid_algos.items())):
+        scales = sorted(sc_map.keys())
+        tpc_vals = [float(np.mean([p[0] for p in sc_map[s]])) for s in scales]
+        rt_vals = [max(1e-6, float(np.mean([p[1] for p in sc_map[s]]))) for s in scales]
+        all_rts.extend(rt_vals)
+        color = ALGO_PALETTE[idx % len(ALGO_PALETTE)]
+
+        delta_tag = ""
+        if algo != "best_rule" and best_rule_tpc:
+            rels = [
+                (tpc_vals[k] - best_rule_tpc[s]) / max(1.0, best_rule_tpc[s]) * 100.0
+                for k, s in enumerate(scales)
+                if s in best_rule_tpc
+            ]
+            if rels:
+                delta_tag = f" ({float(np.mean(rels)):+.1f}%)"
+
+        h1 = ax1.plot(
+            scales,
+            tpc_vals,
+            color=color,
+            linewidth=cfg.main_lw,
+            marker="o",
+            label=f"{algo} TPC{delta_tag}",
+        )
+        h2 = ax2.plot(
+            scales,
+            rt_vals,
+            color=color,
+            linewidth=cfg.ref_lw,
+            linestyle="--",
+            marker="s",
+            alpha=0.80,
+            label=f"{algo} Runtime",
+        )
+        legend_handles.extend(h1 + h2)
+        legend_labels.extend([h.get_label() for h in (h1 + h2)])
+
+    # 若不同算法求解耗时跨度超 50 倍（如毫秒级 MARL vs 百秒级元启发式），右轴自动切换对数坐标
+    if all_rts and (max(all_rts) / max(1e-6, min(all_rts))) > 50.0:
+        ax2.set_yscale("log")
 
     ax1.set_xlabel("Problem Scale (Items)", labelpad=cfg.labelpad)
     ax1.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
     ax2.set_ylabel("Single-Episode Runtime (s)", labelpad=cfg.labelpad)
-    ax1.set_xticks(scales)
-
-    lines = l1 + l2
-    labels = [l.get_label() for l in lines]
-    ax1.legend(lines, labels, frameon=False, loc="best")
+    ax1.set_xticks(sorted(all_scales))
+    ax1.legend(
+        legend_handles,
+        legend_labels,
+        frameon=False,
+        loc="best",
+        ncol=2 if len(valid_algos) > 2 else 1,
+    )
     return save_figure(fig, out_path, dpi=cfg.dpi)
 
 
