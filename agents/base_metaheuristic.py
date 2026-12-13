@@ -12,6 +12,7 @@ import numpy as np
 from agents.base_policy import BasePolicy
 from config.env_config import EnvConfig
 from config.scenario_schema import ScenarioConfig, apply_scenario_cost_rates
+from env.des_engine import DeadlockError
 from env_wrappers.omw_aec_env import OMWAECEnv
 
 
@@ -77,13 +78,31 @@ def evaluate_genome_deterministic(
     policy.reset_episode()
 
     t0 = time.perf_counter()
-    ag, obs, mask, info = run_env.reset_async(seed=int(eval_seed), progress=1.0)
-    while ag is not None:
-        assert obs is not None and mask is not None
-        act = policy.select_action(ag, obs, mask, deterministic=True)
-        ag, _, info = run_env.step_async(ag, act)
-        obs = info["next_obs"]
-        mask = info["next_mask"]
+    try:
+        ag, obs, mask, info = run_env.reset_async(seed=int(eval_seed), progress=1.0)
+        while ag is not None:
+            assert obs is not None and mask is not None
+            act = policy.select_action(ag, obs, mask, deterministic=True)
+            ag, _, info = run_env.step_async(ag, act)
+            obs = info["next_obs"]
+            mask = info["next_mask"]
+    except DeadlockError:
+        # 变异基因触发物理拥堵死锁视为不可行解，直接赋予未完工大罚项（+1e9）淘汰
+        infer_s = time.perf_counter() - t0
+        cur_tpc = float(getattr(run_env.engine, "total_cost", 0.0))
+        cur_t = float(getattr(run_env.engine.state, "t_now", 0.0))
+        bd = getattr(run_env.engine, "cost_breakdown", {})
+        return {
+            "tpc": cur_tpc,
+            "fitness": compute_penalized_fitness(cur_tpc, 0.0),
+            "completion_rate": 0.0,
+            "makespan_h": cur_t,
+            "inference_time_s": float(infer_s),
+            "cost_breakdown": {k: float(v) for k, v in bd.items()},
+            "trunc_fail_penalty": float(
+                getattr(run_env.engine, "trunc_fail_penalty", 0.0)
+            ),
+        }
     infer_s = time.perf_counter() - t0
 
     tpc = float(info["total_cost"])
