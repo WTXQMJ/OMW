@@ -333,6 +333,9 @@ class StochasticDESEngine(DESEngine):
             elif task_type == CRANE_UNLOAD:
                 st.status[item_id] = STATUS_SITE_BUF
                 st.truck_id[item_id] = -1
+                # 若吊机卸车在途期间恰好触发工地堆场缩容，激活“只出不进”过渡标记防误报溢出
+                if int(np.sum(st.status == STATUS_SITE_BUF)) > st.site_cap_max:
+                    st.allow_shrink_overcap = True
 
             if st.allow_shrink_overcap:
                 if int(np.sum(st.status == STATUS_SITE_BUF)) <= st.site_cap_max:
