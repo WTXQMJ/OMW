@@ -219,6 +219,15 @@ class StochasticDESEngine(DESEngine):
 
         avail_trucks = np.flatnonzero(st.truck_state == TRUCK_FACTORY)
         assert len(avail_trucks) > 0, "No available truck for TA dispatch"
+
+        # 防死锁：工厂仅剩最后 1 辆车时，若装车质检把所有 in_degree==0 构件报废，取消发车（存活件留厂，不扣 C_trip）
+        if len(avail_trucks) == 1 and not any(
+            int(st.in_degree[i]) == 0 for i in survivors
+        ):
+            if self.cfg.enable_invariants:
+                st.check_invariants()
+            return 0.0
+
         truck_v = int(avail_trucks[0])
 
         st.truck_state[truck_v] = TRUCK_TRANSIT
