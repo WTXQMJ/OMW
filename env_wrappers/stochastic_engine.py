@@ -281,12 +281,37 @@ class StochasticDESEngine(DESEngine):
                 (st.status == STATUS_TRANSIT) & (st.truck_id == truck_v)
             )
             kept: List[int] = []
+            failed_ready: List[int] = []
             p_aa = float(self.perturbation.p_qc_aa)
             for idx in on_truck:
-                if self._can_fail_qc(int(idx), p_aa):
-                    self._rollback_item_to_pool(int(idx), "AA")
+                item_i = int(idx)
+                if self._can_fail_qc(item_i, p_aa):
+                    if int(st.in_degree[item_i]) == 0:
+                        failed_ready.append(item_i)
+                    else:
+                        self._rollback_item_to_pool(item_i, "AA")
                 else:
-                    kept.append(int(idx))
+                    kept.append(item_i)
+
+            # 防死锁保底：若全车队均已抵场且工地无任何可吊构件，保留本车至少 1 块 in_degree==0 构件避免全车卡死
+            other_trucks_avail = int(np.sum(st.truck_state == TRUCK_FACTORY)) + max(
+                0, int(np.sum(st.truck_state == TRUCK_TRANSIT)) - 1
+            )
+            site_has_ready = (
+                st.select_best_jit_item() != -1 or st.select_best_buf_item() != -1
+            )
+            kept_has_ready = any(int(st.in_degree[i]) == 0 for i in kept)
+            if (
+                failed_ready
+                and other_trucks_avail == 0
+                and not site_has_ready
+                and not kept_has_ready
+                and len(kept) > 0
+            ):
+                kept.append(failed_ready.pop(0))
+            for item_i in failed_ready:
+                self._rollback_item_to_pool(item_i, "AA")
+
             kept_arr = np.asarray(kept, dtype=np.int32)
 
             if len(kept_arr) > 0:
@@ -498,6 +523,22 @@ class StochasticOMWEnv(OMWEnv):
             self.masker,
             enable_transit_obs_ext=self.enable_transit_obs_ext,
         )
+
+    def _advance_until_decision(self):
+        """推进离散事件；若 FEL 耗尽时 AA 因历史 Wait 被锁但仍有合法作业，自动解锁防伪死锁。"""
+        from env.des_engine import DeadlockError
+
+        try:
+            return super()._advance_until_decision()
+        except DeadlockError:
+            if not self.engine.fel and self.wait_locked.get("AA", False):
+                aa_mask = self.masker.get_aa_mask(
+                    self.engine, fel_empty=True, soft_mask=self.soft_mask_on
+                )
+                if np.any(aa_mask[1:] == 1):
+                    self.wait_locked["AA"] = False
+                    return super()._advance_until_decision()
+            raise
 
     def _build_info(self, term_state: Dict[str, Any]) -> Dict[str, Any]:
         info = super()._build_info(term_state)
