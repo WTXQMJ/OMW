@@ -447,7 +447,7 @@ def plot_cost_breakdown_stacked(
         bottoms += vals
 
     ax.set_xticks(x)
-    ax.set_xticklabels(labels)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
     ax.set_xlabel("Algorithm / Scenario", labelpad=cfg.labelpad)
     ax.set_ylabel("Mean Cost Breakdown (CNY)", labelpad=cfg.labelpad)
     ax.legend(frameon=False, loc="upper left", bbox_to_anchor=(1.02, 1.0))
@@ -497,6 +497,9 @@ def plot_multi_seed_boxplot(
         median.set_color("black")
         median.set_linewidth(cfg.ref_lw)
 
+    ax.tick_params(axis="x", labelrotation=30)
+    for lbl in ax.get_xticklabels():
+        lbl.set_horizontalalignment("right")
     ax.set_xlabel("Algorithm", labelpad=cfg.labelpad)
     ax.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
     return save_figure(fig, out_path, dpi=cfg.dpi)
@@ -623,7 +626,12 @@ def plot_ablation_comparison(
     colors = [ALGO_PALETTE[i % len(ALGO_PALETTE)] for i in range(len(labels))]
     ax.bar(x, means, yerr=stds, capsize=4, width=0.5, color=colors, edgecolor="black", linewidth=0.6)
     ax.set_xticks(x)
-    ax.set_xticklabels(labels)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
+    # 纵轴从最小值附近起始，避免 TPC 量级相近时柱高差异被压平
+    lo = min(m - s for m, s in zip(means, stds))
+    hi = max(m + s for m, s in zip(means, stds))
+    pad = max((hi - lo) * 0.15, 1.0)
+    ax.set_ylim(max(0.0, lo - pad), hi + pad)
     ax.set_xlabel("Ablation Configuration", labelpad=cfg.labelpad)
     ax.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
     return save_figure(fig, out_path, dpi=cfg.dpi)
@@ -1103,6 +1111,35 @@ def plot_run_figures(
     return saved
 
 
+def _write_filtered_csv(
+    src: Path,
+    out_dir: Path,
+    scenario_filter: Optional[str],
+    perturbation_filter: Optional[str],
+) -> Path:
+    """按 scenario_name / perturbation_name 过滤 CSV 并写出副本，返回副本路径。"""
+    dst = out_dir / src.name
+    fields, rows = _read_csv_rows(src)
+    if not fields:
+        return dst
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kept = []
+    for r in rows:
+        scen = (r.get("scenario_name") or "").strip()
+        pert = (r.get("perturbation_name") or "det").strip() or "det"
+        if scenario_filter and scen != scenario_filter:
+            continue
+        if perturbation_filter and pert != perturbation_filter:
+            continue
+        kept.append(r)
+    with dst.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(kept)
+    print(f"[Filter] {src.name}: {len(rows)} -> {len(kept)} rows (scenario={scenario_filter}, pert={perturbation_filter})")
+    return dst
+
+
 def plot_benchmark_comparison(
     results_dir: Union[str, Path] = "results",
     out_dir: Union[str, Path] = "results/comparison_figures",
@@ -1110,6 +1147,8 @@ def plot_benchmark_comparison(
     style_overrides: Optional[Dict[str, Any]] = None,
     t_deadline: float = 1008.0,
     ablation_algos: Optional[Sequence[str]] = None,
+    scenario_filter: Optional[str] = None,
+    perturbation_filter: Optional[str] = None,
 ) -> List[Path]:
     """Generate cross-algorithm comparison figures from benchmark CSVs and optional run_dirs."""
     cfg = _resolve_cfg(style_overrides)
@@ -1121,6 +1160,14 @@ def plot_benchmark_comparison(
     summary_csv = res_path / "benchmark_summary.csv"
     raw_csv = res_path / "benchmark_raw.csv"
     mc_raw_csv = res_path / "benchmark_mc_raw.csv"
+
+    # 按算例/扰动过滤：写入 out_dir/_filtered/ 临时副本，原始 CSV 只读不改
+    if scenario_filter or perturbation_filter:
+        filt_dir = target_dir / "_filtered"
+        summary_csv = _write_filtered_csv(summary_csv, filt_dir, scenario_filter, perturbation_filter)
+        raw_csv = _write_filtered_csv(raw_csv, filt_dir, scenario_filter, perturbation_filter)
+        if not perturbation_filter or perturbation_filter != "det":
+            mc_raw_csv = _write_filtered_csv(mc_raw_csv, filt_dir, scenario_filter, perturbation_filter)
 
     for res in (
         plot_cost_breakdown_stacked(summary_csv, target_dir / "cost_breakdown_stacked.png", cfg),
@@ -1154,6 +1201,8 @@ def main() -> None:
     parser.add_argument("--run_dirs", "--run-dirs", dest="run_dirs", nargs="*", default=None, help="Optional run dirs for multi-algorithm convergence.")
     parser.add_argument("--dpi", type=int, default=600, help="Export DPI (600-1200).")
     parser.add_argument("--t_deadline", "--t-deadline", dest="t_deadline", type=float, default=1008.0, help="Deadline reference line in hours.")
+    parser.add_argument("--scenario", type=str, default=None, help="仅绘制指定 scenario_name（如 base_26）。")
+    parser.add_argument("--perturbation", type=str, default=None, help="仅绘制指定 perturbation_name（如 det / full_stochastic_severe）。")
     args = parser.parse_args()
 
     overrides: Dict[str, Any] = {"dpi": args.dpi}
@@ -1167,6 +1216,8 @@ def main() -> None:
             run_dirs=args.run_dirs,
             style_overrides=overrides,
             t_deadline=args.t_deadline,
+            scenario_filter=args.scenario,
+            perturbation_filter=args.perturbation,
         )
         print(f"[Plotter] Generated {len(outs)} comparison figure(s) in {args.out_dir}")
 
