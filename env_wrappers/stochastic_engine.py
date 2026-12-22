@@ -534,18 +534,61 @@ class StochasticOMWEnv(OMWEnv):
         )
 
     def _advance_until_decision(self):
-        """推进离散事件；若 FEL 耗尽时 AA 因历史 Wait 被锁但仍有合法作业，自动解锁防伪死锁。"""
+        """推进离散事件；若 FEL 耗尽时触发 AA 伪死锁或全车队环形卡死，自动解锁或紧急退运 1 车。"""
         from env.des_engine import DeadlockError
 
         try:
             return super()._advance_until_decision()
         except DeadlockError:
-            if not self.engine.fel and self.wait_locked.get("AA", False):
-                aa_mask = self.masker.get_aa_mask(
-                    self.engine, fel_empty=True, soft_mask=self.soft_mask_on
-                )
-                if np.any(aa_mask[1:] == 1):
+            if not self.engine.fel:
+                # 情况 1：AA 因历史 Wait 被锁但实际仍有合法作业
+                if self.wait_locked.get("AA", False):
+                    aa_mask = self.masker.get_aa_mask(
+                        self.engine, fel_empty=True, soft_mask=self.soft_mask_on
+                    )
+                    if np.any(aa_mask[1:] == 1):
+                        self.wait_locked["AA"] = False
+                        return super()._advance_until_decision()
+
+                # 情况 2：全车队停在工地且车上/堆场均无 in_degree==0 构件、堆场已满（环形等待死锁）
+                # 物理自愈：将工地滞留最久的 1 辆车原车退运回厂（构件退回 FACTORY，扣 1 次 C_trip，车辆返厂）
+                st = self.engine.state
+                site_trucks = np.flatnonzero(st.truck_state == TRUCK_SITE)
+                if (
+                    len(site_trucks) > 0
+                    and int(np.sum(st.truck_state == TRUCK_FACTORY)) == 0
+                    and int(np.sum(st.truck_state == TRUCK_TRANSIT)) == 0
+                ):
+                    oldest_v = int(site_trucks[int(np.argmin(st.truck_arrive_t[site_trucks]))])
+                    on_truck = np.flatnonzero(
+                        (st.status == STATUS_TRUCK_SITE) & (st.truck_id == oldest_v)
+                    )
+                    if len(on_truck) > 0:
+                        st.status[on_truck] = STATUS_FACTORY
+                        st.is_cured[on_truck] = True
+                        st.truck_id[on_truck] = -1
+                    ret_dt = self.engine._sample_transit_duration()
+                    if ret_dt <= 0.0 and self.engine._nominal_t_transit() <= 0.0:
+                        st.truck_state[oldest_v] = TRUCK_FACTORY
+                        st.truck_arrive_t[oldest_v] = 0.0
+                    else:
+                        st.truck_state[oldest_v] = TRUCK_TRANSIT
+                        self.engine.truck_nominal_eta[oldest_v] = (
+                            st.t_now + self.engine._nominal_t_transit()
+                        )
+                        self.engine.push_event(
+                            st.t_now + ret_dt,
+                            PRIO_RELEASE,
+                            EV_TA_TRUCK_RETURN,
+                            oldest_v,
+                        )
+                    self.engine.cost_breakdown["trip"] += float(self.cfg.c_trip)
+                    self.engine.total_trips += 1
+                    self.engine.total_cost += float(self.cfg.c_trip)
+                    self.wait_locked["TA"] = False
                     self.wait_locked["AA"] = False
+                    if self.cfg.enable_invariants:
+                        st.check_invariants()
                     return super()._advance_until_decision()
             raise
 
