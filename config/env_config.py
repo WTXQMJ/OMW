@@ -156,6 +156,7 @@ C_CRANE_IDLE: float = 2800.0
 C_STARVE: float = 350.0
 STARVE_BUF_H: float = 4.0
 SCALE_REF_COST: bool = False
+ENABLE_SLOT_DAG_EXT: bool = False
 
 TOTAL_PROD_COST_REF: float = 500000.0
 C_LATE_CAP: float = 250000.0
@@ -233,6 +234,7 @@ class EnvConfig:
     c_starve: float = C_STARVE
     starve_buf_h: float = STARVE_BUF_H
     scale_ref_cost: bool = SCALE_REF_COST
+    enable_slot_dag_ext: bool = ENABLE_SLOT_DAG_EXT
     c_late: float = C_LATE
     c_late_cap: float = C_LATE_CAP
     total_prod_cost_ref: float = TOTAL_PROD_COST_REF

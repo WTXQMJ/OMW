@@ -29,8 +29,9 @@ class HeuristicAgent(BasePolicy):
 
     def select_pa_action(self, obs: np.ndarray, mask: np.ndarray) -> int:
         """Pick valid slot with minimum slack; break ties by mold_match == 1."""
-        # 从尾部切出 K*4 槽位，兼容 legacy(context=7) 与 s_curve(context=8)
-        slots = obs[-self.k_window * 4 :].reshape(self.k_window, 4)
+        # 自动适配 legacy(27)/s_curve(28) 与 7 维 DAG 槽位扩展(42/43)
+        slot_dim = 7 if len(obs) >= 7 + self.k_window * 7 else 4
+        slots = obs[-self.k_window * slot_dim :].reshape(self.k_window, slot_dim)
         best_action = -1
         best_key = (float("inf"), 1, self.k_window + 1)
 

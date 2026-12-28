@@ -141,9 +141,39 @@ def test_scale_ref_cost_conservation() -> None:
     print(f"[PASS] test_scale_ref_cost_conservation | N={scenario.n_items}, c_ref={c_ref_used:.1f}")
 
 
+def test_slot_dag_ext_and_attention_actor() -> None:
+    """校验 PA 7 维 DAG 槽位扩展与 PASlotAttentionActor 动态前向/掩码。"""
+    import torch
+    from config.train_config import TrainConfig
+    from models import build_actors
+
+    scenario = load_scenario_json(BASE_26_PATH)
+    cfg = EnvConfig(
+        crane_billing_mode="s_curve",
+        enable_slot_dag_ext=True,
+    )
+    raw = make_omw_env(scenario=scenario, cfg=cfg)
+    aec = OMWAECEnv(base_env=raw, obs_mode="mode_b")
+    spec = aec.obs_spec
+    assert spec["pa_slot_dim"] == 7, f"Expected pa_slot_dim=7, got {spec['pa_slot_dim']}"
+    assert spec["pa_obs_dim"] == 8 + 5 * 7
+
+    train_cfg = TrainConfig(actor_arch="slot_attention")
+    actors = build_actors(train_cfg, cfg, obs_spec=spec)
+    ag, obs, mask, _ = aec.reset(seed=0, progress=1.0)
+    logits = actors[ag](
+        torch.as_tensor(obs, dtype=torch.float32),
+        torch.as_tensor(mask, dtype=torch.int8),
+    )
+    assert logits.shape == (spec["act_dims"][ag],)
+    assert torch.all(torch.isfinite(logits))
+    print("[PASS] test_slot_dag_ext_and_attention_actor")
+
+
 if __name__ == "__main__":
     test_heuristic_zero_starvation_and_conservation()
     test_stochastic_starvation_monotonic()
     test_aec_obs_spec_modes()
     test_scale_ref_cost_conservation()
+    test_slot_dag_ext_and_attention_actor()
     print("[ALL PASS] test_starvation_engine")

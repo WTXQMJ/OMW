@@ -223,7 +223,7 @@ def build_agent_q_net(
         else train_cfg.actor_arch
     )
 
-    if agent_id == "PA" and actor_arch == "shared_scorer":
+    if agent_id == "PA" and actor_arch in ("shared_scorer", "slot_attention"):
         return PAPointerQNetwork(
             k_window=int(spec["k_window"]),
             context_dim=int(spec["pa_ctx_dim"]),

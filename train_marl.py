@@ -211,6 +211,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="开启多规模尺度无关归一化与 c_ref(N)=10000*N/26 动态定标。",
     )
+    parser.add_argument(
+        "--actor-arch",
+        type=str,
+        choices=["shared_scorer", "slot_attention", "mlp"],
+        default="shared_scorer",
+        help="PA Actor 网络架构（slot_attention 启用轻量 Cross-Attention）。",
+    )
+    parser.add_argument(
+        "--enable-slot-dag-ext",
+        action="store_true",
+        help="开启 PA 候选槽位 4->7 维 DAG/模具倒计时扩展特征。",
+    )
     parser.add_argument("--no-csv", action="store_true", help="终评跳过写入主表 CSV。")
     parser.add_argument("--auto-plot", action="store_true", help="终评后自动输出单跑诊断图。")
     parser.add_argument("--wandb", action="store_true", help="启用 W&B 日志。")
@@ -226,8 +238,9 @@ def _build_train_config(
     """根据命令行参数构建 TrainConfig 并自动派生清晰消融归档算法名。"""
     use_pointer = not bool(args.no_pointer)
     use_pbrs_annealing = args.pbrs_mode == "anneal"
+    resolved_arch = "mlp" if not use_pointer else str(args.actor_arch)
     cfg = TrainConfig(
-        actor_arch="shared_scorer" if use_pointer else "mlp",
+        actor_arch=resolved_arch,
         critic_mode=args.critic_mode,
         use_pointer_head=use_pointer,
         use_popart=not bool(args.no_popart),
@@ -291,6 +304,7 @@ def run_single_seed(
             c_starve=float(args.c_starve),
             starve_buf_h=float(args.starve_buf_h),
             scale_ref_cost=bool(args.scale_ref_cost),
+            enable_slot_dag_ext=bool(args.enable_slot_dag_ext),
         ),
         main_scenario,
     )

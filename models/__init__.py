@@ -10,6 +10,7 @@ from models.central_critic import CentralizedCritic, PopArtLayer
 from models.local_critic import LocalCritic
 from models.mlp_actor import MaskedMLPActor
 from models.pa_network import PASharedScorerActor
+from models.pa_attention_network import PASlotAttentionActor
 
 
 def resolve_obs_spec(
@@ -81,6 +82,14 @@ def build_actors(
 
     if actor_arch == "shared_scorer":
         pa_actor: nn.Module = PASharedScorerActor(
+            k_window=k_win,
+            context_dim=pa_ctx_dim,
+            slot_dim=pa_slot_dim,
+            hidden_dims=train_cfg.hidden_dims,
+            activation=train_cfg.activation,
+        )
+    elif actor_arch == "slot_attention":
+        pa_actor = PASlotAttentionActor(
             k_window=k_win,
             context_dim=pa_ctx_dim,
             slot_dim=pa_slot_dim,

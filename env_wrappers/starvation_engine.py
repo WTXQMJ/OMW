@@ -196,7 +196,12 @@ class StarvationCostMixin:
 
 
 class StarvationObsMixin:
-    """在 PA/TA/AA 及全局 Critic 观测中追加 1 维 pc_window_slack_norm。"""
+    """在 PA/TA/AA 及全局 Critic 观测中追加 1 维 pc_window_slack_norm，并支持 PA 槽位 4->7 维扩展。"""
+
+    @property
+    def pa_slot_dim(self) -> int:
+        """动态暴露 PA 槽位特征维度供 OMWAECEnv.obs_spec 探测。"""
+        return 7 if bool(getattr(self.cfg, "enable_slot_dag_ext", False)) else 4
 
     def _slack_feat(self, engine: DESEngine) -> np.ndarray:
         val = (
@@ -206,14 +211,56 @@ class StarvationObsMixin:
         )
         return np.array([val], dtype=np.float32)
 
+    def _build_slot_dag_ext(self, engine: DESEngine) -> np.ndarray:
+        """为 K 个候选槽位各计算 3 维扩展特征：[下游关键路径松弛度, 后继扇出度, 模具释放倒计时]。"""
+        st = engine.state
+        k_win = int(self.cfg.k_window)
+        window = st.get_rolling_window()
+        s_ref = max(float(self.cfg.s_ref), 1e-6)
+        t_cycle_ref = max(float(self.cfg.t_cycle_ref), 1e-6)
+        fanout_denom = max(1.0, float(st.n_items) * 0.25)
+        ext = np.zeros((k_win, 3), dtype=np.float32)
+
+        for k in range(k_win):
+            item_id = int(window[k])
+            if item_id < 0:
+                continue
+            # 1. 下游关键路径松弛度
+            cp_slack = float(st.latest_start[item_id]) - float(st.t_now)
+            ext[k, 0] = float(np.clip(cp_slack / s_ref, -1.0, 1.0))
+            # 2. 后继节点扇出度
+            n_children = len(st.dag_children[item_id])
+            ext[k, 1] = float(np.clip(float(n_children) / fanout_denom, 0.0, 1.0))
+            # 3. 对应模具组释放倒计时（有空闲模具时为 0）
+            m_grp = int(st.mold_group[st.mold_type[item_id]])
+            if int(st.mold_locked[m_grp]) < int(st.mold_total[m_grp]):
+                ext[k, 2] = 0.0
+            else:
+                min_rem = t_cycle_ref
+                for b in range(st.m_beds):
+                    b_item = int(st.bed_item[b])
+                    if b_item >= 0 and int(st.mold_group[st.mold_type[b_item]]) == m_grp:
+                        rem = max(0.0, float(st.bed_free_t[b]) - float(st.t_now))
+                        if rem < min_rem:
+                            min_rem = rem
+                ext[k, 2] = float(np.clip(min_rem / t_cycle_ref, 0.0, 1.0))
+        return ext
+
     def build_pa_obs(self, bed_id: int, engine: DESEngine) -> np.ndarray:
-        """将 pc_window_slack_norm 插在 PA context(7) 末尾、slots(4*K) 之前。"""
+        """将 pc_window_slack_norm 插在 PA context(7) 末尾，可选将槽位由 4 维扩至 7 维。"""
         base = super().build_pa_obs(bed_id, engine)  # type: ignore[misc]
-        if self.cfg.crane_billing_mode != "s_curve":
-            return base
         ctx = base[:7]
-        slots = base[7:]
-        return np.concatenate([ctx, self._slack_feat(engine), slots]).astype(np.float32)
+        raw_slots = base[7:].reshape(int(self.cfg.k_window), 4)
+
+        if self.cfg.crane_billing_mode == "s_curve":
+            ctx = np.concatenate([ctx, self._slack_feat(engine)]).astype(np.float32)
+
+        if bool(getattr(self.cfg, "enable_slot_dag_ext", False)):
+            ext_3 = self._build_slot_dag_ext(engine)
+            slots = np.concatenate([raw_slots, ext_3], axis=1).reshape(-1)
+        else:
+            slots = raw_slots.reshape(-1)
+        return np.concatenate([ctx, slots]).astype(np.float32)
 
     def build_ta_obs(self, engine: DESEngine) -> np.ndarray:
         """在 TA 观测末尾追加 1 维 pc_window_slack_norm。"""
