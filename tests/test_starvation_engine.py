@@ -106,7 +106,7 @@ def test_aec_obs_spec_modes() -> None:
         spec = aec.obs_spec
         assert spec["base_pa_ctx_dim"] == 8, f"Expected base_pa_ctx_dim=8, got {spec['base_pa_ctx_dim']}"
         assert spec["global_state_dim"] == 26, f"Expected global_state_dim=26, got {spec['global_state_dim']}"
-        ag, obs, mask, _ = aec.reset(seed=0, progress=1.0)
+        ag, obs, mask, _ = aec.reset_async(seed=0, progress=1.0)
         assert obs.shape == (spec["obs_dims"][ag],), f"Shape mismatch in {mode}: {obs.shape} vs {spec['obs_dims'][ag]}"
         assert np.all(np.isfinite(obs)) and np.all((obs >= -1.0001) & (obs <= 1.0001))
     print("[PASS] test_aec_obs_spec_modes")
