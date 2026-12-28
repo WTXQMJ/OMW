@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import subprocess
 from typing import Any, Dict, Optional, Tuple
 
 
@@ -74,6 +75,20 @@ def _to_json_safe(obj: Any) -> Any:
     return obj
 
 
+def _resolve_git_commit() -> str:
+    """获取当前工作区 git 短提交号（不可用时优雅返回 unknown）。"""
+    try:
+        out = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(PROJECT_ROOT),
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+        return out.decode("utf-8", errors="ignore").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
 def save_config_snapshot(
     run_paths: RunPaths,
     algo_name: str,
@@ -85,12 +100,13 @@ def save_config_snapshot(
     scenario: Any = None,
     extra: Optional[Dict[str, Any]] = None,
 ) -> Path:
-    """Save algorithm, scenario, hyperparameters, seed, and start time to config_snapshot.json."""
+    """Save algorithm, scenario, hyperparameters, seed, git_commit, and start time to config_snapshot.json."""
     snapshot: Dict[str, Any] = {
         "algo_name": algo_name,
         "scenario_name": scenario_name,
         "seed": int(seed),
         "start_time": start_time,
+        "git_commit": _resolve_git_commit(),
         "run_timestamp": run_paths.run_timestamp,
         "run_dir": str(run_paths.run_dir),
         "train_cfg": _to_json_safe(train_cfg),

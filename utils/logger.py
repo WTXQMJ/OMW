@@ -270,13 +270,32 @@ class BenchmarkLogger:
             "rework_count_mean": 0.0,
             **raw_row,
         }
-        with raw_path.open("a", encoding="utf-8", newline="") as f:
+        # 按 (algo_name, scenario_name, perturbation_name, seed) 主键幂等覆盖去重
+        pk = (
+            str(full_raw.get("algo_name", "")).strip(),
+            str(full_raw.get("scenario_name", "")).strip(),
+            (str(full_raw.get("perturbation_name", "det")).strip() or "det"),
+            str(full_raw.get("seed", "")).strip(),
+        )
+        existing_rows: List[Dict[str, Any]] = []
+        if not write_header and raw_path.exists():
+            with raw_path.open("r", encoding="utf-8", newline="") as f:
+                for r in csv.DictReader(f):
+                    r_pk = (
+                        str(r.get("algo_name", "")).strip(),
+                        str(r.get("scenario_name", "")).strip(),
+                        (str(r.get("perturbation_name", "det")).strip() or "det"),
+                        str(r.get("seed", "")).strip(),
+                    )
+                    if r_pk != pk:
+                        existing_rows.append(r)
+        existing_rows.append(full_raw)
+        with raw_path.open("w", encoding="utf-8", newline="") as f:
             writer = csv.DictWriter(
                 f, fieldnames=BENCHMARK_RAW_COLUMNS, extrasaction="ignore"
             )
-            if write_header:
-                writer.writeheader()
-            writer.writerow(full_raw)
+            writer.writeheader()
+            writer.writerows(existing_rows)
 
         self.rebuild_benchmark_summary(raw_path=raw_path, summary_path=summary_path)
         return raw_path, summary_path
@@ -410,3 +429,135 @@ class BenchmarkLogger:
         if self._wandb is not None:
             self._wandb.finish()
             self._wandb = None
+
+
+def _paired_wilcoxon_pvalue(x: np.ndarray, y: np.ndarray) -> Optional[float]:
+    """计算配对样本 (x, y) 的 Wilcoxon 符号秩检验双侧 p-value（无 scipy 时优雅返回 None）。"""
+    diff = np.asarray(x, dtype=np.float64) - np.asarray(y, dtype=np.float64)
+    diff = diff[np.abs(diff) > 1e-12]
+    if len(diff) < 5:
+        return None
+    try:
+        from scipy.stats import wilcoxon  # type: ignore
+
+        _, p_val = wilcoxon(diff, alternative="two-sided")
+        return float(p_val)
+    except Exception:
+        return None
+
+
+def export_paper_summary_table(
+    results_dir: Path,
+    scenario: str,
+    perturbation: str = "det",
+    ref_algo: str = "best_rule",
+    out_dir: Optional[Path] = None,
+) -> Tuple[Path, Path]:
+    """聚合 benchmark_summary.csv 与 benchmark_mc_raw.csv，输出带 Wilcoxon p-value 的论文主表（CSV + MD）。"""
+    res_dir = Path(results_dir)
+    target_dir = Path(out_dir) if out_dir is not None else res_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    summary_path = res_dir / "benchmark_summary.csv"
+    mc_path = res_dir / "benchmark_mc_raw.csv"
+
+    # 按 algo -> {mc_seed: mean_tpc} 聚合 CRN 配对样本
+    mc_by_algo: Dict[str, Dict[str, List[float]]] = {}
+    if mc_path.exists() and mc_path.stat().st_size > 0:
+        with mc_path.open("r", encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f):
+                if r.get("scenario_name") != scenario:
+                    continue
+                if (r.get("perturbation_name") or "det") != perturbation:
+                    continue
+                algo = r.get("algo_name", "").strip()
+                mc_s = str(r.get("mc_seed", "")).strip()
+                try:
+                    tpc = float(r.get("tpc", ""))
+                except ValueError:
+                    continue
+                mc_by_algo.setdefault(algo, {}).setdefault(mc_s, []).append(tpc)
+
+    ref_mc = {
+        k: float(np.mean(v)) for k, v in mc_by_algo.get(ref_algo, {}).items()
+    }
+
+    rows_out: List[Dict[str, Any]] = []
+    ref_tpc_mean: Optional[float] = None
+    summary_rows: List[Dict[str, str]] = []
+    if summary_path.exists() and summary_path.stat().st_size > 0:
+        with summary_path.open("r", encoding="utf-8", newline="") as f:
+            for r in csv.DictReader(f):
+                if r.get("scenario_name") == scenario and (r.get("perturbation_name") or "det") == perturbation:
+                    summary_rows.append(r)
+                    if r.get("algo_name") == ref_algo:
+                        ref_tpc_mean = float(r.get("tpc_mean", 0.0))
+
+    for r in summary_rows:
+        algo = r.get("algo_name", "")
+        tpc_m = float(r.get("tpc_mean", 0.0))
+        tpc_s = float(r.get("tpc_std", 0.0))
+        cvar = float(r.get("tpc_cvar95_mean", tpc_m))
+        ms_m = float(r.get("makespan_mean", 0.0))
+        ms_s = float(r.get("makespan_std", 0.0))
+        comp = float(r.get("completion_rate", 0.0)) * 100.0
+        ontime = float(r.get("on_time_rate", 0.0)) * 100.0
+        inf_ms = float(r.get("inference_time_s_mean", 0.0)) * 1000.0
+
+        # 若存在 MC 单局明细，补充单局级 std 与配对 Wilcoxon p-value
+        algo_mc_map = {k: float(np.mean(v)) for k, v in mc_by_algo.get(algo, {}).items()}
+        mc_std = float(np.std(list(algo_mc_map.values()))) if len(algo_mc_map) > 1 else tpc_s
+        common_seeds = sorted(set(algo_mc_map.keys()) & set(ref_mc.keys()))
+        p_val = (
+            _paired_wilcoxon_pvalue(
+                np.array([algo_mc_map[s] for s in common_seeds]),
+                np.array([ref_mc[s] for s in common_seeds]),
+            )
+            if (algo != ref_algo and common_seeds)
+            else None
+        )
+        imp_pct = (
+            ((ref_tpc_mean - tpc_m) / ref_tpc_mean * 100.0)
+            if (ref_tpc_mean and ref_tpc_mean > 0)
+            else 0.0
+        )
+        rows_out.append(
+            {
+                "algo_name": algo,
+                "tpc_mean": round(tpc_m, 2),
+                "tpc_std_seed": round(tpc_s, 2),
+                "tpc_std_mc": round(mc_std, 2),
+                "tpc_cvar95": round(cvar, 2),
+                "makespan_mean_h": round(ms_m, 2),
+                "makespan_std_h": round(ms_s, 2),
+                "completion_pct": round(comp, 1),
+                "on_time_pct": round(ontime, 1),
+                "inference_ms": round(inf_ms, 2),
+                "improv_vs_ref_pct": round(imp_pct, 2),
+                "wilcoxon_p": f"{p_val:.4e}" if p_val is not None else "-",
+            }
+        )
+
+    csv_out = target_dir / f"paper_summary_{scenario}_{perturbation}.csv"
+    md_out = target_dir / f"paper_summary_{scenario}_{perturbation}.md"
+    fieldnames = list(rows_out[0].keys()) if rows_out else ["algo_name"]
+    with csv_out.open("w", encoding="utf-8", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fieldnames)
+        w.writeheader()
+        w.writerows(rows_out)
+
+    lines = [
+        f"# Paper Benchmark Table ({scenario} / {perturbation}, ref={ref_algo})\n",
+        "| Algorithm | TPC Mean ± Std(MC) | CVaR95 | Makespan (h) | Comp% | OnTime% | Time (ms) | vs Ref (%) | Wilcoxon p |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in rows_out:
+        lines.append(
+            f"| {r['algo_name']} | {r['tpc_mean']:,.0f} ± {r['tpc_std_mc']:,.0f} | "
+            f"{r['tpc_cvar95']:,.0f} | {r['makespan_mean_h']:.1f} ± {r['makespan_std_h']:.1f} | "
+            f"{r['completion_pct']:.1f}% | {r['on_time_pct']:.1f}% | {r['inference_ms']:.1f} | "
+            f"{r['improv_vs_ref_pct']:+.2f}% | {r['wilcoxon_p']} |"
+        )
+    with md_out.open("w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return csv_out, md_out
