@@ -219,6 +219,38 @@ def test_snapshot_clone_isolation() -> None:
     print(f"[PASS] test_snapshot_clone_isolation | clone_tpc={c1:.1f}")
 
 
+def test_rolling_meta_and_oracle_smoke() -> None:
+    """冒烟校验限时 RollingMetaPolicy 事件触发重搜与 HindsightOracleSolver。"""
+    from agents.rolling_meta import HindsightOracleSolver, RollingMetaPolicy
+
+    scenario = load_scenario_json(BASE_26_PATH)
+    pert = load_perturbation_json(SEVERE_PERT_PATH)
+    cfg = EnvConfig(crane_billing_mode="s_curve", c_starve=350.0, starve_buf_h=4.0)
+    env = make_omw_env(scenario=scenario, cfg=cfg, perturbation=pert)
+
+    policy = RollingMetaPolicy(
+        n_items=scenario.n_items,
+        k_window=cfg.k_window,
+        mode="ga",
+        reopt_time_limit_s=0.15,
+        seed=0,
+    )
+    policy.bind_env(env)
+    info, _ = _run_episode(env, policy, seed=1001)
+    assert info["total_cost"] > 0.0
+    assert policy.reopt_count >= 0
+
+    oracle = HindsightOracleSolver(
+        scenario=scenario, env_cfg=cfg, perturbation=pert, mode="ga", time_limit_s=0.2
+    )
+    res = oracle.solve_episode(mc_seed=1001)
+    assert res["oracle_tpc"] > 0.0 and res["n_evals"] >= 1
+    print(
+        f"[PASS] test_rolling_meta_and_oracle_smoke | reopt={policy.reopt_count}, "
+        f"rolling_tpc={info['total_cost']:.1f}, oracle_tpc={res['oracle_tpc']:.1f}"
+    )
+
+
 if __name__ == "__main__":
     test_heuristic_zero_starvation_and_conservation()
     test_stochastic_starvation_monotonic()
@@ -226,4 +258,5 @@ if __name__ == "__main__":
     test_scale_ref_cost_conservation()
     test_slot_dag_ext_and_attention_actor()
     test_snapshot_clone_isolation()
+    test_rolling_meta_and_oracle_smoke()
     print("[ALL PASS] test_starvation_engine")
