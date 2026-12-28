@@ -1140,6 +1140,160 @@ def _write_filtered_csv(
     return dst
 
 
+def plot_paired_difference(
+    mc_raw_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+    ref_algo: str = "best_rule",
+) -> Optional[Path]:
+    """绘制同扰动样本（CRN mc_seed）配对差值分布图（TPC_algo - TPC_ref，负值表示优于基准）。"""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(mc_raw_csv))
+    if not rows or not {"algo_name", "mc_seed", "tpc"}.issubset(set(fields)):
+        print("[SKIP] paired_difference.png: benchmark_mc_raw.csv missing required columns.")
+        return None
+
+    by_algo: Dict[str, Dict[str, List[float]]] = {}
+    for r in rows:
+        algo = (r.get("algo_name") or "").strip()
+        mc_s = str(r.get("mc_seed") or "").strip()
+        val = _safe_float(r.get("tpc"), float("nan"))
+        if algo and mc_s and np.isfinite(val):
+            by_algo.setdefault(algo, {}).setdefault(mc_s, []).append(val)
+
+    if ref_algo not in by_algo:
+        print(f"[SKIP] paired_difference.png: reference algo '{ref_algo}' not found.")
+        return None
+    ref_map = {k: float(np.mean(v)) for k, v in by_algo[ref_algo].items()}
+
+    labels, diffs = [], []
+    for algo in sorted(by_algo.keys()):
+        if algo == ref_algo:
+            continue
+        cur_map = {k: float(np.mean(v)) for k, v in by_algo[algo].items()}
+        common = sorted(set(cur_map.keys()) & set(ref_map.keys()))
+        if len(common) < 2:
+            continue
+        labels.append(algo)
+        diffs.append([cur_map[s] - ref_map[s] for s in common])
+
+    if not diffs:
+        print("[SKIP] paired_difference.png: no paired CRN samples available.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax, cfg)
+    bp = ax.boxplot(diffs, tick_labels=labels, patch_artist=True, widths=0.45)
+    for idx, patch in enumerate(bp["boxes"]):
+        patch.set_facecolor(ALGO_PALETTE[idx % len(ALGO_PALETTE)])
+        patch.set_alpha(0.75)
+    for med in bp["medians"]:
+        med.set_color("black")
+        med.set_linewidth(cfg.ref_lw)
+    ax.axhline(0.0, color="#D62728", linestyle="--", linewidth=cfg.ref_lw, label=f"Ref ({ref_algo})")
+    ax.tick_params(axis="x", labelrotation=30)
+    for lbl in ax.get_xticklabels():
+        lbl.set_horizontalalignment("right")
+    ax.set_xlabel("Algorithm", labelpad=cfg.labelpad)
+    ax.set_ylabel(f"Paired TPC Diff vs {ref_algo} (CNY)", labelpad=cfg.labelpad)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def plot_runtime_cost_pareto(
+    summary_csv: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """绘制在线决策耗时（对数 X 轴，ms）与总成本 TPC（Y 轴）帕累托对比图。"""
+    cfg = _resolve_cfg(style)
+    fields, rows = _read_csv_rows(Path(summary_csv))
+    if not rows or not {"algo_name", "tpc_mean", "inference_time_s_mean"}.issubset(set(fields)):
+        print("[SKIP] runtime_cost_pareto.png: benchmark_summary.csv missing required columns.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize, constrained_layout=True)
+    style_axes(ax, cfg)
+    plotted = 0
+    for idx, r in enumerate(rows):
+        t_ms = _safe_float(r.get("inference_time_s_mean"), float("nan")) * 1000.0
+        tpc = _safe_float(r.get("tpc_mean"), float("nan"))
+        tpc_std = _safe_float(r.get("tpc_std", 0.0))
+        if not (np.isfinite(t_ms) and t_ms > 0.0 and np.isfinite(tpc)):
+            continue
+        algo = r.get("algo_name", "")
+        color = ALGO_PALETTE[idx % len(ALGO_PALETTE)]
+        ax.errorbar(
+            t_ms,
+            tpc,
+            yerr=tpc_std,
+            fmt="s",
+            markersize=7,
+            capsize=4,
+            color=color,
+            linewidth=cfg.ref_lw,
+            label=algo,
+        )
+        plotted += 1
+
+    if plotted == 0:
+        plt.close(fig)
+        print("[SKIP] runtime_cost_pareto.png: no valid runtime/TPC points.")
+        return None
+
+    ax.set_xscale("log")
+    ax.set_xlabel("Online Decision / Episode Time (ms, log scale)", labelpad=cfg.labelpad)
+    ax.set_ylabel("Total Project Cost (CNY)", labelpad=cfg.labelpad)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
+def plot_rolling_window_bookings(
+    plan_json: Union[str, Path],
+    out_path: Union[str, Path],
+    style: Optional[Union[PlotConfig, Dict[str, Any]]] = None,
+) -> Optional[Path]:
+    """绘制 RollingTimeWindowPlanner 输出的塔吊 PC 专项班组 P50/P90 预约时间窗甘特图。"""
+    cfg = _resolve_cfg(style)
+    data = _read_json_dict(Path(plan_json))
+    bookings = data.get("crane_booking_windows")
+    if not isinstance(bookings, list) or not bookings:
+        print("[SKIP] rolling_window_bookings.png: crane_booking_windows missing.")
+        return None
+
+    fig, ax = plt.subplots(figsize=cfg.figsize_wide, constrained_layout=True)
+    style_axes(ax, cfg)
+    y_pos = np.arange(len(bookings))
+    for idx, w in enumerate(bookings):
+        s90, e90 = _safe_float(w.get("p90_start_h")), _safe_float(w.get("p90_end_h"))
+        s50, e50 = _safe_float(w.get("p50_start_h")), _safe_float(w.get("p50_end_h"))
+        ax.barh(
+            idx,
+            max(e90 - s90, 0.5),
+            left=s90,
+            height=0.55,
+            color="#AEC7E8",
+            edgecolor="#1F77B4",
+            linewidth=0.8,
+            label="P90 Risk-Buffered Window" if idx == 0 else None,
+        )
+        ax.barh(
+            idx,
+            max(e50 - s50, 0.5),
+            left=s50,
+            height=0.30,
+            color="#1F77B4",
+            label="P50 Expected Window" if idx == 0 else None,
+        )
+    ax.set_yticks(y_pos)
+    ax.set_yticklabels([f"Window {i + 1} ({w.get('n_items', 0)} pcs)" for i, w in enumerate(bookings)])
+    ax.invert_yaxis()
+    ax.set_xlabel("Project Time (h)", labelpad=cfg.labelpad)
+    ax.set_ylabel("PC Crane Booking Slot", labelpad=cfg.labelpad)
+    ax.legend(frameon=False, loc="best")
+    return save_figure(fig, out_path, dpi=cfg.dpi)
+
+
 def plot_benchmark_comparison(
     results_dir: Union[str, Path] = "results",
     out_dir: Union[str, Path] = "results/comparison_figures",
@@ -1177,6 +1331,8 @@ def plot_benchmark_comparison(
         plot_action_distribution(summary_csv, target_dir / "action_distribution.png", cfg),
         plot_scale_runtime_dual_axis(summary_csv, target_dir / "scale_runtime_dual_axis.png", cfg),
         plot_disturbance_tail_risk(raw_csv, target_dir / "disturbance_tail_risk.png", cfg, mc_raw_csv=mc_raw_csv),
+        plot_paired_difference(mc_raw_csv, target_dir / "paired_difference.png", cfg),
+        plot_runtime_cost_pareto(summary_csv, target_dir / "runtime_cost_pareto.png", cfg),
     ):
         if res is not None:
             saved.append(res)
@@ -1203,9 +1359,16 @@ def main() -> None:
     parser.add_argument("--t_deadline", "--t-deadline", dest="t_deadline", type=float, default=1008.0, help="Deadline reference line in hours.")
     parser.add_argument("--scenario", type=str, default=None, help="仅绘制指定 scenario_name（如 base_26）。")
     parser.add_argument("--perturbation", type=str, default=None, help="仅绘制指定 perturbation_name（如 det / full_stochastic_severe）。")
+    parser.add_argument("--plan-json", "--plan_json", dest="plan_json", type=str, default="", help="滚动时间窗规划器输出 JSON 路径（绘制 P50/P90 预约窗图）。")
     args = parser.parse_args()
 
     overrides: Dict[str, Any] = {"dpi": args.dpi}
+    if args.plan_json:
+        out_p = Path(args.out_dir) / "rolling_window_bookings.png"
+        Path(args.out_dir).mkdir(parents=True, exist_ok=True)
+        res = plot_rolling_window_bookings(args.plan_json, out_p, style=overrides)
+        if res is not None:
+            print(f"[Plotter] Generated rolling window figure -> {res}")
     if args.run_dir:
         outs = plot_run_figures(args.run_dir, style_overrides=overrides)
         print(f"[Plotter] Generated {len(outs)} run figure(s) in {Path(args.run_dir) / 'figures'}")
