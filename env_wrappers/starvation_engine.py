@@ -404,6 +404,8 @@ class EnvSnapshotMixin:
             "mold_switch_count": int(eng.mold_switch_count),
             "total_trips": int(eng.total_trips),
             "s_curve": eng.s_curve.copy() if hasattr(eng, "s_curve") else None,
+            "_ext_windows_sorted": copy.deepcopy(eng._ext_windows_sorted),
+            "_site_cap_sorted": copy.deepcopy(eng._site_cap_sorted),
         }
         # 若为随机扰动引擎，同步保存扩展状态
         for attr in ("truck_nominal_eta", "item_rework_counts"):
@@ -480,6 +482,8 @@ class EnvSnapshotMixin:
         eng.buf_hoist_count = int(es["buf_hoist_count"])
         eng.mold_switch_count = int(es["mold_switch_count"])
         eng.total_trips = int(es["total_trips"])
+        eng._ext_windows_sorted = copy.deepcopy(es["_ext_windows_sorted"])
+        eng._site_cap_sorted = copy.deepcopy(es["_site_cap_sorted"])
         eng.trace_log.clear()
         for attr in ("truck_nominal_eta", "item_rework_counts"):
             if attr in es and hasattr(eng, attr):
