@@ -177,6 +177,7 @@ class BaseMARLTrainer(ABC):
         scenario: ScenarioConfig,
         env_cfg: EnvConfig,
         perturbation: Any = None,
+        s_curve_cache_dir: Optional[Union[str, Path]] = None,
     ) -> Any:
         """通过 make_omw_env 组装底层环境（支持 s_curve/随机扰动）并外包 OMWAECEnv。"""
         from env_wrappers.stochastic_engine import make_omw_env
@@ -186,6 +187,7 @@ class BaseMARLTrainer(ABC):
             cfg=env_cfg,
             perturbation=perturbation,
             enable_transit_obs_ext=bool(self.train_cfg.enable_transit_obs_ext),
+            s_curve_cache_dir=s_curve_cache_dir,
         )
         base_env = OMWAECEnv(
             base_env=raw_env,
@@ -203,6 +205,8 @@ class BaseMARLTrainer(ABC):
         self,
         scenario: ScenarioConfig,
         scenario_list: Optional[Sequence[ScenarioConfig]] = None,
+        val_scenarios: Optional[Sequence[ScenarioConfig]] = None,
+        s_curve_cache_dir: Optional[Union[str, Path]] = None,
         results_dir: Union[str, Path] = RESULTS_DIR,
         resume_ckpt: str = "",
         pretrained_ckpt: str = "",
@@ -232,12 +236,15 @@ class BaseMARLTrainer(ABC):
         train_env_pool: List[Tuple[ScenarioConfig, Any, float]] = []
         for sc in train_scenarios:
             sc_env_cfg = self.resolve_episode_env_cfg(self.env_cfg, sc)
-            sc_env = self.build_env(sc, sc_env_cfg, perturbation=perturbation)
+            sc_env = self.build_env(
+                sc, sc_env_cfg, perturbation=perturbation, s_curve_cache_dir=s_curve_cache_dir
+            )
             grad_factor = self.compute_scale_grad_factor(sc)
             train_env_pool.append((sc, sc_env, grad_factor))
 
         extra_snap: Dict[str, Any] = {
-            "train_scenarios": [sc.name for sc in train_scenarios],
+            "train_scenarios_count": len(train_scenarios),
+            "val_scenarios_count": len(val_scenarios) if val_scenarios else 0,
             "finetune_mode": bool(self.train_cfg.finetune_mode),
         }
         if resume_ckpt:
@@ -383,25 +390,60 @@ class BaseMARLTrainer(ABC):
             eval_makespan_val: object = ""
             eval_comp_val: object = ""
             if should_eval:
-                # 中间定期评测强制 write_csv=False，绝不污染正式 benchmark_raw.csv
-                eval_summary = evaluate_policy(
-                    policy=self.get_eval_policy(),
-                    scenario=scenario,
-                    env_cfg=eval_env_cfg,
-                    seeds=eval_seeds,
-                    policy_name=f"{self.train_cfg.algo_name}_ep{ep}",
-                    scenario_name=self.train_cfg.scenario_name,
-                    checkpoint_path=str(best_ckpt),
-                    logger=logger,
-                    write_csv=False,
-                    algo_name=self.train_cfg.algo_name,
-                    eval_mode="train_eval",
-                    run_dir=str(run_paths.run_dir),
-                    results_dir=resolved_results_dir,
-                    obs_mode=self.train_cfg.obs_mode,
-                    perturbation=perturbation,
-                    enable_transit_obs_ext=bool(self.train_cfg.enable_transit_obs_ext),
-                )
+                # 若提供独立验证集 val_scenarios，则在全部 Val 算例上聚合评测并选模（零测试集泄露）
+                if val_scenarios:
+                    val_tpcs, val_ms, val_comps = [], [], []
+                    for v_idx, v_sc in enumerate(val_scenarios):
+                        v_cfg = apply_scenario_cost_rates(self.env_cfg, v_sc)
+                        v_res = evaluate_policy(
+                            policy=self.get_eval_policy(),
+                            scenario=v_sc,
+                            env_cfg=v_cfg,
+                            seeds=[self.train_cfg.eval_seed_start + v_idx],
+                            policy_name=f"{self.train_cfg.algo_name}_val_ep{ep}",
+                            scenario_name=v_sc.name,
+                            checkpoint_path=str(best_ckpt),
+                            logger=logger,
+                            write_csv=False,
+                            algo_name=self.train_cfg.algo_name,
+                            eval_mode="val_eval",
+                            run_dir=str(run_paths.run_dir),
+                            results_dir=resolved_results_dir,
+                            obs_mode=self.train_cfg.obs_mode,
+                            perturbation=perturbation,
+                            enable_transit_obs_ext=bool(self.train_cfg.enable_transit_obs_ext),
+                        )
+                        val_tpcs.append(float(v_res["mean_tpc"]))
+                        val_ms.append(float(v_res["mean_makespan_h"]))
+                        val_comps.append(float(v_res["completion_rate"]))
+                    eval_summary = {
+                        "mean_tpc": float(np.mean(val_tpcs)),
+                        "mean_makespan_h": float(np.mean(val_ms)),
+                        "completion_rate": float(np.mean(val_comps)),
+                        "pa_wait_ratio": 0.0,
+                        "ta_hold_ratio": 0.0,
+                        "aa_idle_ratio": 0.0,
+                    }
+                else:
+                    # 中间定期评测强制 write_csv=False，绝不污染正式 benchmark_raw.csv
+                    eval_summary = evaluate_policy(
+                        policy=self.get_eval_policy(),
+                        scenario=scenario,
+                        env_cfg=eval_env_cfg,
+                        seeds=eval_seeds,
+                        policy_name=f"{self.train_cfg.algo_name}_ep{ep}",
+                        scenario_name=self.train_cfg.scenario_name,
+                        checkpoint_path=str(best_ckpt),
+                        logger=logger,
+                        write_csv=False,
+                        algo_name=self.train_cfg.algo_name,
+                        eval_mode="train_eval",
+                        run_dir=str(run_paths.run_dir),
+                        results_dir=resolved_results_dir,
+                        obs_mode=self.train_cfg.obs_mode,
+                        perturbation=perturbation,
+                        enable_transit_obs_ext=bool(self.train_cfg.enable_transit_obs_ext),
+                    )
                 degeneracy_monitor.inspect(
                     progress=progress,
                     episode=ep,

@@ -188,6 +188,24 @@ def parse_args() -> argparse.Namespace:
         default=4.0,
         help="s_curve 模式下的基准进度 S 曲线允许缓冲时长（h）。",
     )
+    parser.add_argument(
+        "--train-pool-dir",
+        type=str,
+        default="",
+        help="分布级训练算例池目录（加载目录下全部 .json 算例用于随机抽样训练）。",
+    )
+    parser.add_argument(
+        "--val-dir",
+        type=str,
+        default="",
+        help="独立验证集目录（用于挑选 best_tpc.pt，与测试集严格隔离）。",
+    )
+    parser.add_argument(
+        "--s-curve-cache-dir",
+        type=str,
+        default="",
+        help="S 曲线磁盘缓存目录（reset() 查表零开销）。",
+    )
     parser.add_argument("--no-csv", action="store_true", help="终评跳过写入主表 CSV。")
     parser.add_argument("--auto-plot", action="store_true", help="终评后自动输出单跑诊断图。")
     parser.add_argument("--wandb", action="store_true", help="启用 W&B 日志。")
@@ -240,11 +258,23 @@ def _build_train_config(
     return cfg
 
 
+def _load_scenarios_from_dir(dir_path: str) -> List[ScenarioConfig]:
+    """按文件名排序加载指定目录下的全部算例 JSON。"""
+    p = Path(dir_path)
+    if not p.is_dir():
+        raise FileNotFoundError(f"Scenario directory not found: {p}")
+    json_files = sorted(p.glob("*.json"))
+    if not json_files:
+        raise ValueError(f"No .json scenario files found in {p}")
+    return [load_scenario_json(fp) for fp in json_files]
+
+
 def run_single_seed(
     args: argparse.Namespace,
     seed: int,
     main_scenario: ScenarioConfig,
     scenario_list: Optional[List[ScenarioConfig]],
+    val_scenarios: Optional[List[ScenarioConfig]] = None,
     perturbation: Optional[PerturbationConfig] = None,
 ) -> Dict[str, Any]:
     """实例化注册算法训练器并执行单随机种子端到端训练。"""
@@ -266,11 +296,13 @@ def run_single_seed(
     )
 
     # 通过 make_omw_env + OMWAECEnv 动态探测精确 obs_spec（含可选在途扩展维度）
+    cache_dir = Path(args.s_curve_cache_dir) if args.s_curve_cache_dir else None
     raw_probe = make_omw_env(
         scenario=main_scenario,
         cfg=env_cfg,
         perturbation=perturbation,
         enable_transit_obs_ext=bool(train_cfg.enable_transit_obs_ext),
+        s_curve_cache_dir=cache_dir,
     )
     probe_env = OMWAECEnv(base_env=raw_probe, obs_mode=train_cfg.obs_mode)
     trainer = create_trainer(
@@ -282,6 +314,8 @@ def run_single_seed(
     return trainer.fit(
         scenario=main_scenario,
         scenario_list=scenario_list,
+        val_scenarios=val_scenarios,
+        s_curve_cache_dir=cache_dir,
         results_dir=Path(args.results_dir),
         resume_ckpt=args.resume,
         pretrained_ckpt=args.pretrained_ckpt,
@@ -298,10 +332,14 @@ def main() -> None:
     perturbation: Optional[PerturbationConfig] = (
         load_perturbation_json(args.perturbation) if args.perturbation else None
     )
-    scenario_list: Optional[List[ScenarioConfig]] = (
-        [load_scenario_json(p) for p in args.scenario_list]
-        if args.scenario_list
-        else None
+    if args.train_pool_dir:
+        scenario_list = _load_scenarios_from_dir(args.train_pool_dir)
+    elif args.scenario_list:
+        scenario_list = [load_scenario_json(p) for p in args.scenario_list]
+    else:
+        scenario_list = None
+    val_scenarios: Optional[List[ScenarioConfig]] = (
+        _load_scenarios_from_dir(args.val_dir) if args.val_dir else None
     )
     seed_list: List[int] = (
         [int(s) for s in args.seeds] if args.seeds is not None else [int(args.seed)]
@@ -310,7 +348,14 @@ def main() -> None:
     results: List[Dict[str, Any]] = []
     for s in seed_list:
         results.append(
-            run_single_seed(args, s, main_scenario, scenario_list, perturbation=perturbation)
+            run_single_seed(
+                args,
+                s,
+                main_scenario,
+                scenario_list,
+                val_scenarios=val_scenarios,
+                perturbation=perturbation,
+            )
         )
 
     tpcs = [r["tpc"] for r in results]
