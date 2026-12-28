@@ -206,6 +206,11 @@ def parse_args() -> argparse.Namespace:
         default="",
         help="S 曲线磁盘缓存目录（reset() 查表零开销）。",
     )
+    parser.add_argument(
+        "--scale-ref-cost",
+        action="store_true",
+        help="开启多规模尺度无关归一化与 c_ref(N)=10000*N/26 动态定标。",
+    )
     parser.add_argument("--no-csv", action="store_true", help="终评跳过写入主表 CSV。")
     parser.add_argument("--auto-plot", action="store_true", help="终评后自动输出单跑诊断图。")
     parser.add_argument("--wandb", action="store_true", help="启用 W&B 日志。")
@@ -285,6 +290,7 @@ def run_single_seed(
             crane_billing_mode=args.crane_billing_mode,
             c_starve=float(args.c_starve),
             starve_buf_h=float(args.starve_buf_h),
+            scale_ref_cost=bool(args.scale_ref_cost),
         ),
         main_scenario,
     )

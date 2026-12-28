@@ -879,6 +879,11 @@ def main() -> None:
     )
     parser.add_argument("--c-starve", type=float, default=350.0, help="s_curve 窝工费率（元/h）。")
     parser.add_argument("--starve-buf-h", type=float, default=4.0, help="s_curve 缓冲时长（h）。")
+    parser.add_argument(
+        "--scale-ref-cost",
+        action="store_true",
+        help="开启多规模尺度无关归一化与 c_ref(N)=10000*N/26 动态定标。",
+    )
     parser.add_argument("--no-csv", action="store_true", help="跳过写入 benchmark CSV。")
     parser.add_argument("--no-plot", action="store_true", help="Phase 1A 套件完成后跳过自动出图。")
     args = parser.parse_args()
@@ -892,6 +897,7 @@ def main() -> None:
             crane_billing_mode=args.crane_billing_mode,
             c_starve=float(args.c_starve),
             starve_buf_h=float(args.starve_buf_h),
+            scale_ref_cost=bool(args.scale_ref_cost),
         ),
         scenario,
     )

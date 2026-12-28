@@ -112,8 +112,38 @@ def test_aec_obs_spec_modes() -> None:
     print("[PASS] test_aec_obs_spec_modes")
 
 
+def test_scale_ref_cost_conservation() -> None:
+    """校验 scale_60 下 scale_ref_cost=True 时 c_ref(N) 动态缩放与 alpha=0 账本守恒。"""
+    scale_60_path = PROJECT_ROOT / "configs" / "scenarios" / "scale_60.json"
+    scenario = load_scenario_json(scale_60_path)
+    cfg = EnvConfig(
+        crane_billing_mode="s_curve",
+        c_starve=350.0,
+        starve_buf_h=4.0,
+        scale_ref_cost=True,
+        alpha_init=0.0,
+        enable_mask_annealing=False,
+        enable_invariants=True,
+    )
+    env = make_omw_env(scenario=scenario, cfg=cfg)
+    expected_c_ref = 10000.0 * (float(scenario.n_items) / 26.0)
+    assert abs(float(env.cfg.reference_core_cost) - expected_c_ref) < 1e-6
+
+    policy = HeuristicAgent(k_window=cfg.k_window)
+    info, total_rew = _run_episode(env, policy, seed=0)
+    c_ref_used = float(info["reference_core_cost"])
+    assert abs(c_ref_used - expected_c_ref) < 1e-6
+    for ag, r_sum in total_rew.items():
+        restored = -r_sum * c_ref_used
+        assert abs(restored - float(info["total_cost"])) < 1e-3, (
+            f"Scale-60 agent {ag} conservation failed: {restored} vs {info['total_cost']}"
+        )
+    print(f"[PASS] test_scale_ref_cost_conservation | N={scenario.n_items}, c_ref={c_ref_used:.1f}")
+
+
 if __name__ == "__main__":
     test_heuristic_zero_starvation_and_conservation()
     test_stochastic_starvation_monotonic()
     test_aec_obs_spec_modes()
+    test_scale_ref_cost_conservation()
     print("[ALL PASS] test_starvation_engine")

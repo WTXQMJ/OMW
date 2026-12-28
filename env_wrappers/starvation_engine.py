@@ -296,6 +296,27 @@ class StarvationStochasticObsBuilder(StarvationObsMixin, StochasticObsBuilder):
     """随机扰动 + S 曲线观测构建器。"""
 
 
+def apply_scale_aware_cfg(
+    cfg: Optional[EnvConfig], scenario: Optional[ScenarioConfig]
+) -> EnvConfig:
+    """开启 scale_ref_cost 时按算例规模 N 动态定标 reference_core_cost 与观测归一化参考量。"""
+    base_cfg = cfg if cfg is not None else EnvConfig()
+    if not base_cfg.scale_ref_cost or scenario is None:
+        return base_cfg
+    n_items = max(1, int(scenario.n_items))
+    c_ref_n = 10000.0 * (float(n_items) / 26.0)
+    c_inv_ref_n = max(15.0, 0.6 * float(n_items))
+    c_site_ref_n = max(4.0, float(scenario.initial_site_cap))
+    s_ref_n = max(168.0, 0.17 * float(scenario.t_deadline))
+    return replace(
+        base_cfg,
+        reference_core_cost=c_ref_n,
+        c_inv_ref=c_inv_ref_n,
+        c_site_max_ref=c_site_ref_n,
+        s_ref=s_ref_n,
+    )
+
+
 class StarvationOMWEnv(OMWEnv):
     """确定性 S 曲线断供归责环境（零改动冻结 env/）。"""
 
@@ -306,7 +327,8 @@ class StarvationOMWEnv(OMWEnv):
         s_curve: Optional[np.ndarray] = None,
         s_curve_cache_dir: Optional[Path] = None,
     ) -> None:
-        super().__init__(scenario=scenario, cfg=cfg)
+        eff_cfg = apply_scale_aware_cfg(cfg, scenario)
+        super().__init__(scenario=scenario, cfg=eff_cfg)
         self.engine = StarvationDESEngine(
             self.scenario,
             self.cfg,
@@ -314,6 +336,11 @@ class StarvationOMWEnv(OMWEnv):
             s_curve_cache_dir=s_curve_cache_dir,
         )
         self.obs_builder = StarvationObsBuilder(self.cfg, self.masker)
+
+    def _build_info(self, term_state: Dict[str, Any]) -> Dict[str, Any]:
+        info = super()._build_info(term_state)
+        info["reference_core_cost"] = float(self.cfg.reference_core_cost)
+        return info
 
 
 class StarvationStochasticOMWEnv(StochasticOMWEnv):
@@ -328,9 +355,10 @@ class StarvationStochasticOMWEnv(StochasticOMWEnv):
         s_curve: Optional[np.ndarray] = None,
         s_curve_cache_dir: Optional[Path] = None,
     ) -> None:
+        eff_cfg = apply_scale_aware_cfg(cfg, scenario)
         super().__init__(
             scenario=scenario,
-            cfg=cfg,
+            cfg=eff_cfg,
             perturbation=perturbation,
             enable_transit_obs_ext=enable_transit_obs_ext,
         )
@@ -348,3 +376,8 @@ class StarvationStochasticOMWEnv(StochasticOMWEnv):
             self.masker,
             enable_transit_obs_ext=self.enable_transit_obs_ext,
         )
+
+    def _build_info(self, term_state: Dict[str, Any]) -> Dict[str, Any]:
+        info = super()._build_info(term_state)
+        info["reference_core_cost"] = float(self.cfg.reference_core_cost)
+        return info
