@@ -160,7 +160,7 @@ def test_slot_dag_ext_and_attention_actor() -> None:
 
     train_cfg = TrainConfig(actor_arch="slot_attention")
     actors = build_actors(train_cfg, cfg, obs_spec=spec)
-    ag, obs, mask, _ = aec.reset(seed=0, progress=1.0)
+    ag, obs, mask, _ = aec.reset_async(seed=0, progress=1.0)
     logits = actors[ag](
         torch.as_tensor(obs, dtype=torch.float32),
         torch.as_tensor(mask, dtype=torch.int8),
