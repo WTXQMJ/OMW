@@ -169,6 +169,25 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="开启在途交通扩展观测特征（TA 8->11, AA 8->9, Critic 25->29 / 28->32）。",
     )
+    parser.add_argument(
+        "--crane-billing-mode",
+        type=str,
+        choices=["legacy", "s_curve"],
+        default="legacy",
+        help="塔吊计费模式：legacy（原版全天候闲置）或 s_curve（高层固定共享塔吊 S 曲线断供归责）。",
+    )
+    parser.add_argument(
+        "--c-starve",
+        type=float,
+        default=350.0,
+        help="s_curve 模式下的塔吊断供综合窝工费率（元/h）。",
+    )
+    parser.add_argument(
+        "--starve-buf-h",
+        type=float,
+        default=4.0,
+        help="s_curve 模式下的基准进度 S 曲线允许缓冲时长（h）。",
+    )
     parser.add_argument("--no-csv", action="store_true", help="终评跳过写入主表 CSV。")
     parser.add_argument("--auto-plot", action="store_true", help="终评后自动输出单跑诊断图。")
     parser.add_argument("--wandb", action="store_true", help="启用 W&B 日志。")
@@ -231,7 +250,13 @@ def run_single_seed(
     """实例化注册算法训练器并执行单随机种子端到端训练。"""
     resolved_scenario_name = args.scenario_name or main_scenario.name
     env_cfg = apply_scenario_cost_rates(
-        EnvConfig(alpha_init=args.alpha_init), main_scenario
+        EnvConfig(
+            alpha_init=args.alpha_init,
+            crane_billing_mode=args.crane_billing_mode,
+            c_starve=float(args.c_starve),
+            starve_buf_h=float(args.starve_buf_h),
+        ),
+        main_scenario,
     )
     train_cfg = _build_train_config(
         args=args,

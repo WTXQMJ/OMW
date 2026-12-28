@@ -605,15 +605,37 @@ def make_omw_env(
     cfg: Optional[EnvConfig] = None,
     perturbation: Optional[PerturbationConfig] = None,
     enable_transit_obs_ext: bool = False,
+    s_curve_cache_dir: Optional[Any] = None,
 ) -> OMWEnv:
-    """统一底层环境工厂：det.json（且未开扩展观测）100% 直接透传冻结原版 OMWEnv。"""
-    if (
-        perturbation is None or perturbation.is_deterministic
-    ) and not enable_transit_obs_ext:
-        return OMWEnv(scenario=scenario, cfg=cfg)
+    """统一底层环境工厂：按 crane_billing_mode 与扰动配置装配冻结 OMWEnv / 随机 / S 曲线引擎。"""
+    eff_cfg = cfg if cfg is not None else EnvConfig()
+    is_det = (perturbation is None or perturbation.is_deterministic) and not enable_transit_obs_ext
+
+    if eff_cfg.crane_billing_mode == "s_curve":
+        from env_wrappers.starvation_engine import (
+            StarvationOMWEnv,
+            StarvationStochasticOMWEnv,
+        )
+
+        if is_det:
+            return StarvationOMWEnv(
+                scenario=scenario,
+                cfg=eff_cfg,
+                s_curve_cache_dir=s_curve_cache_dir,
+            )
+        return StarvationStochasticOMWEnv(
+            scenario=scenario,
+            cfg=eff_cfg,
+            perturbation=perturbation,
+            enable_transit_obs_ext=enable_transit_obs_ext,
+            s_curve_cache_dir=s_curve_cache_dir,
+        )
+
+    if is_det:
+        return OMWEnv(scenario=scenario, cfg=eff_cfg)
     return StochasticOMWEnv(
         scenario=scenario,
-        cfg=cfg,
+        cfg=eff_cfg,
         perturbation=perturbation,
         enable_transit_obs_ext=enable_transit_obs_ext,
     )

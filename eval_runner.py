@@ -870,6 +870,15 @@ def main() -> None:
     parser.add_argument("--time-limit-s", type=float, default=180.0, help="单种子搜索时间上限（秒）。")
     parser.add_argument("--pop-size", type=int, default=36, help="Memetic GA 种群规模。")
     parser.add_argument("--n-workers", type=int, default=1, help="元启发式并行评估进程数。")
+    parser.add_argument(
+        "--crane-billing-mode",
+        type=str,
+        choices=["legacy", "s_curve"],
+        default="legacy",
+        help="塔吊计费模式：legacy 或 s_curve（高层固定共享塔吊 S 曲线断供归责）。",
+    )
+    parser.add_argument("--c-starve", type=float, default=350.0, help="s_curve 窝工费率（元/h）。")
+    parser.add_argument("--starve-buf-h", type=float, default=4.0, help="s_curve 缓冲时长（h）。")
     parser.add_argument("--no-csv", action="store_true", help="跳过写入 benchmark CSV。")
     parser.add_argument("--no-plot", action="store_true", help="Phase 1A 套件完成后跳过自动出图。")
     args = parser.parse_args()
@@ -878,7 +887,14 @@ def main() -> None:
     perturbation: Optional[PerturbationConfig] = (
         load_perturbation_json(args.perturbation) if args.perturbation else None
     )
-    env_cfg = apply_scenario_cost_rates(EnvConfig(), scenario)
+    env_cfg = apply_scenario_cost_rates(
+        EnvConfig(
+            crane_billing_mode=args.crane_billing_mode,
+            c_starve=float(args.c_starve),
+            starve_buf_h=float(args.starve_buf_h),
+        ),
+        scenario,
+    )
     results_dir = Path(args.results_dir)
     is_smoke_dir = "_smoke_tmp" in str(results_dir).replace("\\", "/")
     best_rule_cfg_path = (

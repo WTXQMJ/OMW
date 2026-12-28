@@ -1,0 +1,119 @@
+"""S 曲线断供归责引擎单测：校验守恒、基准零窝工、越界防护、随机报废单调性与 obs_spec 对齐。"""
+
+from pathlib import Path
+import numpy as np
+
+from agents.heuristic_agent import HeuristicAgent
+from config.env_config import EnvConfig, PROJECT_ROOT
+from config.perturbation_schema import load_perturbation_json
+from config.scenario_schema import load_scenario_json
+from env.state_arrays import STATUS_DONE
+from env_wrappers.omw_aec_env import OMWAECEnv
+from env_wrappers.stochastic_engine import make_omw_env
+
+
+BASE_26_PATH = PROJECT_ROOT / "configs" / "scenarios" / "base_26.json"
+SEVERE_PERT_PATH = PROJECT_ROOT / "configs" / "perturbations" / "full_stochastic_severe.json"
+
+
+def _run_episode(env, policy, seed: int = 0):
+    """运行单局确定性策略并返回终局 info 与累计奖励。"""
+    policy.reset_episode()
+    ag, obs, mask, info = env.reset(seed=seed, progress=1.0)
+    total_rew = {"PA": 0.0, "TA": 0.0, "AA": 0.0}
+    prev_done = 0
+    while ag is not None:
+        act = policy.select_action(ag, obs, mask, deterministic=True)
+        ag, transitions, info = env.step(ag, act)
+        for t_ag, tr in transitions.items():
+            total_rew[t_ag] += float(tr[0])
+        cur_done = int(np.sum(env.engine.state.status == STATUS_DONE))
+        assert cur_done >= prev_done, f"n_done decreased: {prev_done} -> {cur_done}"
+        prev_done = cur_done
+        if ag is not None:
+            obs = env.current_obs
+            mask = env.current_mask
+    return info, total_rew
+
+
+def test_heuristic_zero_starvation_and_conservation() -> None:
+    """校验确定性 Heuristic 自身窝工严格为 0，且 alpha=0 时 7 项账本守恒误差 < 1e-6。"""
+    scenario = load_scenario_json(BASE_26_PATH)
+    cfg = EnvConfig(
+        crane_billing_mode="s_curve",
+        c_starve=350.0,
+        starve_buf_h=0.0,
+        alpha_init=0.0,
+        enable_mask_annealing=False,
+        enable_invariants=True,
+    )
+    env = make_omw_env(scenario=scenario, cfg=cfg)
+    policy = HeuristicAgent(k_window=cfg.k_window)
+    info, total_rew = _run_episode(env, policy, seed=0)
+
+    bd = info["cost_breakdown"]
+    assert abs(float(bd["crane_idle"])) < 1e-6, (
+        f"Heuristic baseline should have ~0 starvation under buf=0, got {bd['crane_idle']}"
+    )
+    sum_bd = sum(float(v) for v in bd.values()) + float(info["trunc_fail_penalty"])
+    assert abs(sum_bd - float(info["total_cost"])) < 1e-6, (
+        f"Cost breakdown mismatch: {sum_bd} vs {info['total_cost']}"
+    )
+    for ag, r_sum in total_rew.items():
+        restored = -r_sum * float(cfg.reference_core_cost)
+        assert abs(restored - float(info["total_cost"])) < 1e-4, (
+            f"Agent {ag} reward conservation failed: {restored} vs {info['total_cost']}"
+        )
+    # 校验终局 n_done >= N 越界防护
+    assert env.engine.get_current_starve_trigger() is None
+    assert env.engine.get_pc_window_slack_norm() == 1.0
+    assert env.engine.integrate_continuous_cost(1000.0, 1010.0) == 0.0
+    print("[PASS] test_heuristic_zero_starvation_and_conservation")
+
+
+def test_stochastic_starvation_monotonic() -> None:
+    """校验叠加 full_stochastic_severe 质检报废后 n_done 单调不减且触发真实断供窝工。"""
+    scenario = load_scenario_json(BASE_26_PATH)
+    pert = load_perturbation_json(SEVERE_PERT_PATH)
+    cfg = EnvConfig(
+        crane_billing_mode="s_curve",
+        c_starve=350.0,
+        starve_buf_h=4.0,
+        alpha_init=0.0,
+        enable_mask_annealing=False,
+        enable_invariants=True,
+    )
+    env = make_omw_env(scenario=scenario, cfg=cfg, perturbation=pert)
+    policy = HeuristicAgent(k_window=cfg.k_window)
+    starve_vals = []
+    for s in range(5):
+        info, _ = _run_episode(env, policy, seed=1000 + s)
+        bd = info["cost_breakdown"]
+        starve_vals.append(float(bd["crane_idle"]))
+        assert abs(sum(float(v) for v in bd.values()) + float(info["trunc_fail_penalty"]) - float(info["total_cost"])) < 1e-6
+    assert any(v > 0.0 for v in starve_vals), f"Expected positive starvation under severe perturbation, got {starve_vals}"
+    print(f"[PASS] test_stochastic_starvation_monotonic | starve={starve_vals}")
+
+
+def test_aec_obs_spec_modes() -> None:
+    """校验 OMWAECEnv 在 s_curve 下 mode_b 与 mode_a 的动态 obs_spec 与观测值域 [-1, 1]。"""
+    scenario = load_scenario_json(BASE_26_PATH)
+    cfg = EnvConfig(crane_billing_mode="s_curve", c_starve=350.0, starve_buf_h=4.0)
+
+    for mode in ("mode_b", "mode_a"):
+        raw = make_omw_env(scenario=scenario, cfg=cfg)
+        aec = OMWAECEnv(base_env=raw, obs_mode=mode)
+        spec = aec.obs_spec
+        assert spec["base_pa_ctx_dim"] == 8, f"Expected base_pa_ctx_dim=8, got {spec['base_pa_ctx_dim']}"
+        assert spec["global_state_dim"] == 26, f"Expected global_state_dim=26, got {spec['global_state_dim']}"
+        ag, obs, mask, _ = aec.reset(seed=0, progress=1.0)
+        assert obs.shape == (spec["obs_dims"][ag],), f"Shape mismatch in {mode}: {obs.shape} vs {spec['obs_dims'][ag]}"
+        assert np.all(np.isfinite(obs)) and np.all((obs >= -1.0001) & (obs <= 1.0001))
+    print("[PASS] test_aec_obs_spec_modes")
+
+
+if __name__ == "__main__":
+    test_heuristic_zero_starvation_and_conservation()
+    test_stochastic_starvation_monotonic()
+    test_aec_obs_spec_modes()
+    print("[ALL PASS] test_starvation_engine")
