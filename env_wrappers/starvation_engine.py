@@ -1,6 +1,7 @@
 """高层固定共享塔吊 S 曲线断供归责引擎与观测扩展（100% 保持 env/ 冻结零改动）。"""
 
 from dataclasses import replace
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -364,7 +365,160 @@ def apply_scale_aware_cfg(
     )
 
 
-class StarvationOMWEnv(OMWEnv):
+class EnvSnapshotMixin:
+    """无副作用环境快照与克隆 Mixin：支持 Rolling GA 与滚动时间窗规划器从任意中途状态并行推演。"""
+
+    def save_state(self) -> Dict[str, Any]:
+        """导出当前环境与引擎的完整深拷贝快照（零副作用，不含 RNG 引用）。"""
+        eng = self.engine
+        st = eng.state
+        state_snap: Dict[str, Any] = {
+            "t_now": float(st.t_now),
+            "status": st.status.copy(),
+            "is_cured": st.is_cured.copy(),
+            "in_degree": st.in_degree.copy(),
+            "bed_state": st.bed_state.copy(),
+            "bed_mold": st.bed_mold.copy(),
+            "bed_item": st.bed_item.copy(),
+            "bed_free_t": st.bed_free_t.copy(),
+            "mold_locked": st.mold_locked.copy(),
+            "truck_state": st.truck_state.copy(),
+            "truck_id": st.truck_id.copy(),
+            "truck_arrive_t": st.truck_arrive_t.copy(),
+            "site_cap_max": int(st.site_cap_max),
+            "allow_shrink_overcap": bool(st.allow_shrink_overcap),
+            "crane_busy": bool(st.crane_busy),
+            "crane_free_t": float(st.crane_free_t),
+            "crane_target_item": int(st.crane_target_item),
+            "crane_task_type": int(st.crane_task_type),
+            "crane_activated": bool(st.crane_activated),
+        }
+        eng_snap: Dict[str, Any] = {
+            "fel": list(eng.fel),
+            "_seq_id": int(eng._seq_id),
+            "cost_breakdown": {k: float(v) for k, v in eng.cost_breakdown.items()},
+            "trunc_fail_penalty": float(eng.trunc_fail_penalty),
+            "total_cost": float(eng.total_cost),
+            "jit_hoist_count": int(eng.jit_hoist_count),
+            "buf_hoist_count": int(eng.buf_hoist_count),
+            "mold_switch_count": int(eng.mold_switch_count),
+            "total_trips": int(eng.total_trips),
+            "s_curve": eng.s_curve.copy() if hasattr(eng, "s_curve") else None,
+        }
+        # 若为随机扰动引擎，同步保存扩展状态
+        for attr in ("truck_nominal_eta", "item_rework_counts"):
+            if hasattr(eng, attr):
+                eng_snap[attr] = getattr(eng, attr).copy()
+        if hasattr(eng, "total_rework_count"):
+            eng_snap["total_rework_count"] = int(eng.total_rework_count)
+        if hasattr(eng, "qc_rework_by_stage"):
+            eng_snap["qc_rework_by_stage"] = dict(eng.qc_rework_by_stage)
+
+        env_snap: Dict[str, Any] = {
+            "valid_step_count": int(self.valid_step_count),
+            "auto_skip_count": int(self.auto_skip_count),
+            "acc_cost": {k: float(v) for k, v in self.acc_cost.items()},
+            "last_phi": {k: (float(v) if v is not None else None) for k, v in self.last_phi.items()},
+            "wait_locked": {
+                "PA": set(self.wait_locked["PA"]),
+                "TA": bool(self.wait_locked["TA"]),
+                "AA": bool(self.wait_locked["AA"]),
+            },
+            "_last_window": self._last_window.copy() if self._last_window is not None else None,
+            "current_agent": self.current_agent,
+            "current_eid": int(self.current_eid) if self.current_eid is not None else None,
+            "current_obs": self.current_obs.copy() if self.current_obs is not None else None,
+            "current_mask": self.current_mask.copy() if self.current_mask is not None else None,
+            "alpha": float(self.alpha),
+            "soft_mask_on": bool(self.soft_mask_on),
+        }
+        return {"state": state_snap, "engine": eng_snap, "env": env_snap}
+
+    def clone_from_snapshot(
+        self,
+        snapshot: Dict[str, Any],
+        seed: int = 0,
+        force_deterministic: bool = False,
+    ) -> OMWEnv:
+        """从快照构造独立隔离的克隆环境副本，绑定全新 RNG 种子，零污染主环境。"""
+        s_curve = snapshot["engine"].get("s_curve")
+        if force_deterministic or not isinstance(self, StarvationStochasticOMWEnv):
+            det_cfg = replace(self.cfg, qc_fail_prob=0.0, enable_trace=False)
+            cloned: OMWEnv = StarvationOMWEnv(
+                scenario=self.scenario,
+                cfg=det_cfg,
+                s_curve=s_curve,
+            )
+        else:
+            stoch_cfg = replace(self.cfg, enable_trace=False)
+            cloned = StarvationStochasticOMWEnv(
+                scenario=self.scenario,
+                cfg=stoch_cfg,
+                perturbation=copy.deepcopy(self.perturbation),
+                enable_transit_obs_ext=self.enable_transit_obs_ext,
+                s_curve=s_curve,
+            )
+
+        rng = np.random.default_rng(int(seed))
+        cloned.rng = rng
+        cloned.engine.np_random = rng
+
+        # 恢复 SoA 物理状态
+        st = cloned.engine.state
+        for k, v in snapshot["state"].items():
+            setattr(st, k, v.copy() if isinstance(v, np.ndarray) else v)
+
+        # 恢复引擎事件队列与账本
+        eng = cloned.engine
+        es = snapshot["engine"]
+        eng.fel = list(es["fel"])
+        eng._seq_id = int(es["_seq_id"])
+        eng.cost_breakdown = {k: float(v) for k, v in es["cost_breakdown"].items()}
+        eng.trunc_fail_penalty = float(es["trunc_fail_penalty"])
+        eng.total_cost = float(es["total_cost"])
+        eng.jit_hoist_count = int(es["jit_hoist_count"])
+        eng.buf_hoist_count = int(es["buf_hoist_count"])
+        eng.mold_switch_count = int(es["mold_switch_count"])
+        eng.total_trips = int(es["total_trips"])
+        eng.trace_log.clear()
+        for attr in ("truck_nominal_eta", "item_rework_counts"):
+            if attr in es and hasattr(eng, attr):
+                setattr(eng, attr, es[attr].copy())
+        if "total_rework_count" in es and hasattr(eng, "total_rework_count"):
+            eng.total_rework_count = int(es["total_rework_count"])
+        if "qc_rework_by_stage" in es and hasattr(eng, "qc_rework_by_stage"):
+            eng.qc_rework_by_stage = dict(es["qc_rework_by_stage"])
+
+        # 恢复 OMWEnv 运行态
+        ev = snapshot["env"]
+        cloned.valid_step_count = int(ev["valid_step_count"])
+        cloned.auto_skip_count = int(ev["auto_skip_count"])
+        cloned.acc_cost = {k: float(v) for k, v in ev["acc_cost"].items()}
+        cloned.last_phi = {
+            k: (float(v) if v is not None else None) for k, v in ev["last_phi"].items()
+        }
+        cloned.wait_locked = {
+            "PA": set(ev["wait_locked"]["PA"]),
+            "TA": bool(ev["wait_locked"]["TA"]),
+            "AA": bool(ev["wait_locked"]["AA"]),
+        }
+        cloned._last_window = (
+            ev["_last_window"].copy() if ev["_last_window"] is not None else None
+        )
+        cloned.current_agent = ev["current_agent"]
+        cloned.current_eid = ev["current_eid"]
+        cloned.current_obs = (
+            ev["current_obs"].copy() if ev["current_obs"] is not None else None
+        )
+        cloned.current_mask = (
+            ev["current_mask"].copy() if ev["current_mask"] is not None else None
+        )
+        cloned.alpha = float(ev["alpha"])
+        cloned.soft_mask_on = bool(ev["soft_mask_on"])
+        return cloned
+
+
+class StarvationOMWEnv(EnvSnapshotMixin, OMWEnv):
     """确定性 S 曲线断供归责环境（零改动冻结 env/）。"""
 
     def __init__(
@@ -390,7 +544,7 @@ class StarvationOMWEnv(OMWEnv):
         return info
 
 
-class StarvationStochasticOMWEnv(StochasticOMWEnv):
+class StarvationStochasticOMWEnv(EnvSnapshotMixin, StochasticOMWEnv):
     """随机扰动 + S 曲线断供归责环境（零改动冻结 env/）。"""
 
     def __init__(

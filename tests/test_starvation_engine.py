@@ -170,10 +170,60 @@ def test_slot_dag_ext_and_attention_actor() -> None:
     print("[PASS] test_slot_dag_ext_and_attention_actor")
 
 
+def test_snapshot_clone_isolation() -> None:
+    """校验 save_state / clone_from_snapshot 克隆推演零污染主环境，且同种子完全可复现。"""
+    scenario = load_scenario_json(BASE_26_PATH)
+    pert = load_perturbation_json(SEVERE_PERT_PATH)
+    cfg = EnvConfig(crane_billing_mode="s_curve", c_starve=350.0, starve_buf_h=4.0)
+    env = make_omw_env(scenario=scenario, cfg=cfg, perturbation=pert)
+    policy = HeuristicAgent(k_window=cfg.k_window)
+
+    ag, obs, mask, _ = env.reset(seed=42, progress=1.0)
+    for _ in range(15):
+        if ag is None:
+            break
+        act = policy.select_action(ag, obs, mask, deterministic=True)
+        ag, _, _ = env.step(ag, act)
+        if ag is not None:
+            obs, mask = env.current_obs, env.current_mask
+
+    # 记录主环境在快照时刻的关键状态
+    snap = env.save_state()
+    t_before = float(env.engine.state.t_now)
+    cost_before = float(env.engine.total_cost)
+    status_before = env.engine.state.status.copy()
+    fel_len_before = len(env.engine.fel)
+
+    def _rollout_clone(clone_seed: int, force_det: bool) -> float:
+        c_env = env.clone_from_snapshot(snap, seed=clone_seed, force_deterministic=force_det)
+        c_ag = c_env.current_agent
+        c_obs = c_env.current_obs
+        c_mask = c_env.current_mask
+        while c_ag is not None:
+            c_act = policy.select_action(c_ag, c_obs, c_mask, deterministic=True)
+            c_ag, _, _ = c_env.step(c_ag, c_act)
+            if c_ag is not None:
+                c_obs, c_mask = c_env.current_obs, c_env.current_mask
+        return float(c_env.engine.total_cost)
+
+    c1 = _rollout_clone(101, force_det=False)
+    c2 = _rollout_clone(101, force_det=False)
+    _ = _rollout_clone(202, force_det=True)
+
+    # 断言同种子可复现，且主环境 100% 未被污染
+    assert abs(c1 - c2) < 1e-6, f"Clone reproducibility failed: {c1} vs {c2}"
+    assert float(env.engine.state.t_now) == t_before
+    assert float(env.engine.total_cost) == cost_before
+    assert np.array_equal(env.engine.state.status, status_before)
+    assert len(env.engine.fel) == fel_len_before
+    print(f"[PASS] test_snapshot_clone_isolation | clone_tpc={c1:.1f}")
+
+
 if __name__ == "__main__":
     test_heuristic_zero_starvation_and_conservation()
     test_stochastic_starvation_monotonic()
     test_aec_obs_spec_modes()
     test_scale_ref_cost_conservation()
     test_slot_dag_ext_and_attention_actor()
+    test_snapshot_clone_isolation()
     print("[ALL PASS] test_starvation_engine")
