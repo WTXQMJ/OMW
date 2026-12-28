@@ -101,9 +101,11 @@ class PASlotAttentionActor(nn.Module):
             return logits.squeeze(0)
         return logits
 
-    def get_distribution(
+    def get_dist(
         self, obs: torch.Tensor, mask: Optional[torch.Tensor] = None
     ) -> Categorical:
-        """返回带非法动作掩码的 Categorical 策略分布。"""
+        """返回带非法动作掩码的 Categorical 策略分布（与 PASharedScorerActor 接口一致）。"""
         logits = self.forward(obs, mask)
         return Categorical(logits=logits)
+
+    get_distribution = get_dist
