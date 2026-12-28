@@ -48,9 +48,9 @@ class CVaRLagrangianTrainer(RecurrentStochTrainer):
         obs_spec: Optional[Dict[str, Any]] = None,
         cvar_beta: float = 0.95,
         cvar_window_size: int = 64,
-        cvar_w_min: float = 0.2,
-        lagrangian_lr: float = 0.05,
-        lagrangian_max: float = 5.0,
+        cvar_w_min: float = 0.35,
+        lagrangian_lr: float = 0.015,
+        lagrangian_max: float = 1.5,
         deadline_viol_target: float = 0.05,
     ) -> None:
         super().__init__(

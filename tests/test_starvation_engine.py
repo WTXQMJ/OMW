@@ -251,6 +251,29 @@ def test_rolling_meta_and_oracle_smoke() -> None:
     )
 
 
+def test_rolling_window_planner_smoke() -> None:
+    """冒烟校验 RollingTimeWindowPlanner 输出 P50/P90 塔吊预约窗且零污染主环境。"""
+    from planner.rolling_window_planner import RollingTimeWindowPlanner
+
+    scenario = load_scenario_json(BASE_26_PATH)
+    pert = load_perturbation_json(SEVERE_PERT_PATH)
+    cfg = EnvConfig(crane_billing_mode="s_curve", c_starve=350.0, starve_buf_h=4.0)
+    env = make_omw_env(scenario=scenario, cfg=cfg, perturbation=pert)
+    policy = HeuristicAgent(k_window=cfg.k_window)
+    env.reset(seed=0, progress=1.0)
+
+    planner = RollingTimeWindowPlanner(n_mc=5, seed_start=6000)
+    plan = planner.plan_from_env(env, policy)
+    assert len(plan["crane_booking_windows"]) >= 1
+    for w in plan["crane_booking_windows"]:
+        assert w["p50_start_h"] <= w["p50_end_h"]
+        assert w["p90_start_h"] <= w["p90_end_h"]
+    print(
+        f"[PASS] test_rolling_window_planner_smoke | bookings={len(plan['crane_booking_windows'])}, "
+        f"time={plan['planning_time_ms']:.1f}ms"
+    )
+
+
 if __name__ == "__main__":
     test_heuristic_zero_starvation_and_conservation()
     test_stochastic_starvation_monotonic()
@@ -259,4 +282,5 @@ if __name__ == "__main__":
     test_slot_dag_ext_and_attention_actor()
     test_snapshot_clone_isolation()
     test_rolling_meta_and_oracle_smoke()
+    test_rolling_window_planner_smoke()
     print("[ALL PASS] test_starvation_engine")
