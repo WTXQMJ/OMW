@@ -118,6 +118,7 @@ C_SITE_MAX_DEFAULT: int = 4
 
 CURE_ON_BED: bool = False
 CRANE_START_MODE: str = "from_first_arrival"
+CRANE_BILLING_MODE: str = "legacy"  # "legacy" | "s_curve"
 QC_FAIL_PROB: float = 0.0
 
 ENABLE_MASK_ANNEALING: bool = True
@@ -152,6 +153,9 @@ C_HOLD: float = 3.6
 C_SITE_OCC: float = 6.0
 C_DEMURRAGE: float = 360.0
 C_CRANE_IDLE: float = 2800.0
+C_STARVE: float = 350.0
+STARVE_BUF_H: float = 4.0
+SCALE_REF_COST: bool = False
 
 TOTAL_PROD_COST_REF: float = 500000.0
 C_LATE_CAP: float = 250000.0
@@ -204,6 +208,7 @@ class EnvConfig:
 
     cure_on_bed: bool = CURE_ON_BED
     crane_start_mode: str = CRANE_START_MODE
+    crane_billing_mode: str = CRANE_BILLING_MODE
     qc_fail_prob: float = QC_FAIL_PROB
 
     enable_mask_annealing: bool = ENABLE_MASK_ANNEALING
@@ -225,6 +230,9 @@ class EnvConfig:
     c_site_occ: float = C_SITE_OCC
     c_demurrage: float = C_DEMURRAGE
     c_crane_idle: float = C_CRANE_IDLE
+    c_starve: float = C_STARVE
+    starve_buf_h: float = STARVE_BUF_H
+    scale_ref_cost: bool = SCALE_REF_COST
     c_late: float = C_LATE
     c_late_cap: float = C_LATE_CAP
     total_prod_cost_ref: float = TOTAL_PROD_COST_REF
