@@ -178,10 +178,17 @@ class BaseMARLTrainer(ABC):
         env_cfg: EnvConfig,
         perturbation: Any = None,
     ) -> Any:
-        """组装 OMWAECEnv（必要时外包 JointActionCacheWrapper），支持后续扰动引擎透传。"""
-        base_env = OMWAECEnv(
+        """通过 make_omw_env 组装底层环境（支持 s_curve/随机扰动）并外包 OMWAECEnv。"""
+        from env_wrappers.stochastic_engine import make_omw_env
+
+        raw_env = make_omw_env(
             scenario=scenario,
             cfg=env_cfg,
+            perturbation=perturbation,
+            enable_transit_obs_ext=bool(self.train_cfg.enable_transit_obs_ext),
+        )
+        base_env = OMWAECEnv(
+            base_env=raw_env,
             obs_mode=self.train_cfg.obs_mode,
             sync_scenario_cfg=False,
         )
