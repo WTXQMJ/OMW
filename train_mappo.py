@@ -1,4 +1,4 @@
-"""MAPPO 定型期训练入口：支持外部 JSON 算例、OMWAECEnv、三道公共护栏与终评唯一主表落盘。"""
+"""[LEGACY_ENTRY] 历史单算法 MAPPO 基线入口（仅支持 legacy 模式）；正式训练请统一使用 train_marl.py。"""
 
 import argparse
 from dataclasses import asdict

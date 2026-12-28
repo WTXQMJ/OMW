@@ -68,7 +68,7 @@ class TrainConfig:
     # Phase 3/4 微调、扩展观测与多规模混训梯度定标
     finetune_mode: bool = False
     enable_transit_obs_ext: bool = False
-    use_scale_grad_norm: bool = False
+    use_scale_grad_norm: bool = False  # 勿与 EnvConfig.scale_ref_cost=True 同时开启，避免双重缩放
     scale_grad_norm_base_n: int = 26
 
     # Reproducibility, Device & Evaluation

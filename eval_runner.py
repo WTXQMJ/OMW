@@ -874,15 +874,22 @@ def main() -> None:
         "--crane-billing-mode",
         type=str,
         choices=["legacy", "s_curve"],
-        default="legacy",
-        help="塔吊计费模式：legacy 或 s_curve（高层固定共享塔吊 S 曲线断供归责）。",
+        default="s_curve",
+        help="塔吊计费模式：s_curve（主线默认）或 legacy（回归兼容）。",
     )
     parser.add_argument("--c-starve", type=float, default=350.0, help="s_curve 窝工费率（元/h）。")
     parser.add_argument("--starve-buf-h", type=float, default=4.0, help="s_curve 缓冲时长（h）。")
     parser.add_argument(
         "--scale-ref-cost",
         action="store_true",
-        help="开启多规模尺度无关归一化与 c_ref(N)=10000*N/26 动态定标。",
+        default=True,
+        help="开启多规模尺度无关归一化与 c_ref(N)=10000*N/26 动态定标（默认开启）。",
+    )
+    parser.add_argument(
+        "--no-scale-ref-cost",
+        action="store_false",
+        dest="scale_ref_cost",
+        help="关闭多规模 c_ref(N) 动态定标。",
     )
     parser.add_argument("--no-csv", action="store_true", help="跳过写入 benchmark CSV。")
     parser.add_argument("--no-plot", action="store_true", help="Phase 1A 套件完成后跳过自动出图。")

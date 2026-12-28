@@ -133,7 +133,7 @@ C_SITE_MAX_DEFAULT: int = 4
 
 CURE_ON_BED: bool = False
 CRANE_START_MODE: str = "from_first_arrival"
-CRANE_BILLING_MODE: str = "legacy"  # "legacy" | "s_curve"
+CRANE_BILLING_MODE: str = "s_curve"  # 主线默认 "s_curve" | "legacy"（仅作回归兼容）
 QC_FAIL_PROB: float = 0.0
 
 ENABLE_MASK_ANNEALING: bool = True
@@ -170,8 +170,8 @@ C_DEMURRAGE: float = 360.0
 C_CRANE_IDLE: float = 2800.0
 C_STARVE: float = 350.0
 STARVE_BUF_H: float = 4.0
-SCALE_REF_COST: bool = False
-ENABLE_SLOT_DAG_EXT: bool = False
+SCALE_REF_COST: bool = True  # 多规模默认在环境侧缩放参考成本（勿与 use_scale_grad_norm 叠加）
+ENABLE_SLOT_DAG_EXT: bool = False  # 可选 7 维 DAG 槽位观测扩展（默认关闭）
 
 TOTAL_PROD_COST_REF: float = 500000.0
 C_LATE_CAP: float = 250000.0

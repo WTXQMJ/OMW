@@ -30,6 +30,8 @@ VALID_COST_RATE_KEYS = frozenset(
         "c_site_occ",
         "c_demurrage",
         "c_crane_idle",
+        "c_starve",
+        "starve_buf_h",
         "c_late",
         "c_late_cap",
         "total_prod_cost_ref",
