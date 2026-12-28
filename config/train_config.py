@@ -5,7 +5,7 @@ from typing import Optional, Tuple
 
 from config.env_config import DEVICE
 
-# Gate-M 实测锁定的基准训练预算与更新密度常量（base_26.json 三种子定标）
+# 基准训练预算与更新密度常量
 E_BENCHMARK: int = 2000
 ON_POLICY_EPU: int = 16
 OFF_POLICY_UPE: int = 16
@@ -18,7 +18,7 @@ class TrainConfig:
 
     # Network & Critic Paradigm Switches
     actor_arch: str = "shared_scorer"
-    critic_mode: str = "multi_head"  # "multi_head" (25-dim, 3 heads) | "shared_onehot" (28-dim)
+    critic_mode: str = "multi_head"  # "multi_head" | "shared_onehot"（输入维度由 obs_spec 动态决定）
     use_pointer_head: bool = True  # 消融 1：False 时强制 PA 退化为扁平 MLP
     use_popart: bool = True  # 消融 2：False 时关闭 Critic PopArt 归一化
     use_pbrs_annealing: bool = True  # 消融 3：False 时配合 pbrs_mode="none"|"fixed"
@@ -28,7 +28,7 @@ class TrainConfig:
     hidden_dims: Tuple[int, ...] = (128, 128)
     activation: str = "tanh"
 
-    # Rollout & Trajectory Collection（已通过 Gate-M 锁定：E_BENCHMARK=2000, ON_POLICY_EPU=16）
+    # Rollout & Trajectory Collection
     rollout_episodes: int = ON_POLICY_EPU
     total_episodes: int = E_BENCHMARK
     off_policy_updates_per_episode: int = OFF_POLICY_UPE

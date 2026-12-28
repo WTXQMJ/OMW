@@ -17,7 +17,6 @@ RESULTS_DIR: Path = PROJECT_ROOT / "results"
 CHECKPOINT_DIR: Path = RESULTS_DIR / "checkpoints"
 LOG_DIR: Path = RESULTS_DIR / "logs"
 
-# Remote baseline reference: D:\zth\OMW ; Local baseline: E:\GITHUB\OMW
 DEVICE: str = os.getenv("OMW_DEVICE", "cuda:0")
 
 
